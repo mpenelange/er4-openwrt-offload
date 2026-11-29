@@ -6,4 +6,15 @@ uci -q batch <<-EOT
 	set firewall.@defaults[0].flow_offloading_hw='1'
 	commit firewall
 EOT
+# Spread what isn't offloaded over the cores with RPS. The four ports share one
+# platform device, so packet steering's default (1: one CPU per device) puts
+# them all on CPU0, where the receive IRQ already is; 2 uses every CPU. Off (0)
+# stays off.
+if [ "$(uci -q get network.globals.packet_steering)" != 0 ]; then
+	uci -q batch <<-EOT
+		set network.globals=globals
+		set network.globals.packet_steering='2'
+		commit network
+	EOT
+fi
 exit 0
