@@ -190,6 +190,8 @@ jobs:
             rel=${d#art/kmods-}
             kernel=$(cat "$d/kernel.txt")
             kver=${kernel%%~*}
+            # artifacts don't keep the executable bit
+            chmod +x "$d/tools/apk"
             apk="env LD_LIBRARY_PATH=$PWD/$d/tools $PWD/$d/tools/apk"
             mkdir "site/$rel"
             # this OpenWrt release's kernel: its file names carry the kernel version
