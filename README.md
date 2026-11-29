@@ -26,6 +26,7 @@ Install the sysupgrade image as usual. Counters are in `/proc/octeon_offload`.
 
 Ready-built images and the kmod for each 25.12 release are on the
 [releases page](https://github.com/mpenelange/er4-openwrt-offload/releases), built by
-`.github/workflows/build.yml`.
+`.github/workflows/build.yml`. Development happens on main, whose builds are kept with the CI
+run for testing; a tag `openwrt-<version>` marks the code released for that OpenWrt version.
 
 GPL-2.0.

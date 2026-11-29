@@ -1,48 +1,51 @@
 # Builds the EdgeRouter 4 image: OpenWrt's own config plus patch 703 and kmod-octeon-offload.
 #
-# Branches follow OpenWrt's: openwrt-25.12 builds OpenWrt 25.12 releases, a later openwrt-26.xx
-# builds 26.xx, and main builds OpenWrt main (a snapshot, as an early warning for the next
-# kernel; never published). The patch comes from patches/octeon-<kernel>/, for whatever kernel
-# that OpenWrt uses.
+# main is where development happens. A push there builds the newest OpenWrt release of
+# SERIES and keeps the images with the run (a test build, never published). The patch comes
+# from patches/octeon-<kernel>/, for whatever kernel that OpenWrt uses.
 #
-# A release build checks that the kernel matches the official release (so official kmods install)
-# and publishes the images and the kmod as the GitHub release "openwrt-<version>".
+# A tag "openwrt-<version>" (e.g. openwrt-25.12.6) publishes: it builds that OpenWrt release
+# from the tagged commit, checks that the kernel matches the official one (so official kmods
+# install) and publishes the GitHub release of the same name, replacing all its files. To ship
+# a fix for a release, move its tag:
+#   git tag -f openwrt-25.12.6 && git push -f origin openwrt-25.12.6
 #
-# Runs on a push that changes the patch, the kmod or this file (the newest release of the branch's
-# series, replacing that release's files), by hand (any release of the series), and weekly: main
-# starts a build on every openwrt-* branch, which builds a new point release if it has none here.
+# Weekly: when OpenWrt has a new point release of a series that has tags here, it tags the
+# newest tag's commit for it (code already released, not main's) and builds it. By hand: on a
+# tag, rebuild that release; on main, a test build of any release, or of OpenWrt main (a
+# snapshot, an early warning for the next kernel).
 name: Build
 
 on:
   workflow_dispatch:
     inputs:
       release:
-        description: 'OpenWrt release, e.g. 25.12.6 (empty: the newest of the branch''s series)'
+        description: 'On main: OpenWrt release, e.g. 25.12.6, or "snapshot" (empty: the newest of SERIES)'
         required: false
-      only_new:
-        description: 'Only if that release has no GitHub release here yet'
-        type: boolean
-        default: false
   push:
-    branches: [ 'openwrt-*' ]
+    branches: [ main ]
+    # paths only apply to branches; a tag push always builds
+    tags: [ 'openwrt-*' ]
     paths: [ 'patches/**', 'package/**', '.github/workflows/build.yml' ]
   schedule:
     - cron: '17 5 * * 1'
 
-# One build per branch at a time. A push cancels one still running (the newer code wins).
+# One build per ref at a time. A push cancels one still running (the newer code wins).
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'push' }}
 
 env:
   TARGET: octeon/generic
+  # The OpenWrt series main is developed against
+  SERIES: '25.12'
 
 permissions:
   contents: write
   actions: write
 
 jobs:
-  # Weekly, on the default branch: start a build on every openwrt-* branch
+  # Weekly: tag and build new OpenWrt point releases of every series that has tags here
   weekly:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-24.04
@@ -50,9 +53,17 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          for b in $(gh api "repos/$GITHUB_REPOSITORY/branches" --paginate -q '.[].name' | grep '^openwrt-'); do
-            echo "build on $b"
-            gh workflow run build.yml -R "$GITHUB_REPOSITORY" --ref "$b" -f only_new=true
+          tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/openwrt-" -q '.[].ref' | sed 's|^refs/tags/openwrt-||')
+          releases=$(curl -fsSL https://downloads.openwrt.org/releases/ | grep -oE 'href="[0-9]+\.[0-9]+\.[0-9]+/' | grep -oE '[0-9.]+[0-9]')
+          for series in $(echo "$tags" | cut -d. -f1,2 | sort -uV); do
+            newest=$(echo "$releases" | grep "^${series//./\\.}\." | sort -V | tail -n1)
+            echo "$tags" | grep -qx "${newest//./\\.}" && { echo "$series: openwrt-$newest is built"; continue; }
+            last=$(echo "$tags" | grep "^${series//./\\.}\." | sort -V | tail -n1)
+            sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/openwrt-$last" -q .sha)
+            echo "$series: OpenWrt $newest is out; tagging openwrt-$last's commit $sha"
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/openwrt-$newest" -f sha="$sha" >/dev/null
+            # a tag made with this token starts no workflow by itself
+            gh workflow run build.yml -R "$GITHUB_REPOSITORY" --ref "openwrt-$newest"
           done
 
   build:
@@ -67,57 +78,43 @@ jobs:
       - name: Pick the release
         id: rel
         env:
-          GH_TOKEN: ${{ github.token }}
           INPUT: ${{ inputs.release }}
-          ONLY_NEW: ${{ inputs.only_new }}
         run: |
-          case "$GITHUB_REF_NAME" in
-          openwrt-*)
-            series=${GITHUB_REF_NAME#openwrt-}
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            rel=${GITHUB_REF_NAME#openwrt-}
+            publish=true
+          else
+            [ "$GITHUB_REF_NAME" = main ] || { echo "::error::builds run on main or on an openwrt-* tag"; exit 1; }
             rel=$INPUT
-            if [ -z "$rel" ]; then
-              rel=$(curl -fsSL https://downloads.openwrt.org/releases/ | grep -oE "href=\"${series//./\\.}\.[0-9]+/" \
-                | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n1)
-            fi
-            [ -n "$rel" ] || { echo "::notice::no OpenWrt $series release yet"; echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0; }
-            case "$rel" in "$series".*) ;; *) echo "::error::$rel isn't an OpenWrt $series release"; exit 1 ;; esac
-            if [ "$ONLY_NEW" = true ] && gh release view "openwrt-$rel" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              echo "openwrt-$rel is already built"
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-            fi
-            {
-              echo "release=$rel"
-              echo "ref=v$rel"
-              echo "dl=https://downloads.openwrt.org/releases/$rel/targets/$TARGET"
-              echo "publish=true"
-            } >> "$GITHUB_OUTPUT"
-            ;;
-          *)
-            # OpenWrt main: a snapshot build, checked but never published
-            {
-              echo "release=snapshot"
-              echo "ref=main"
-              echo "dl=https://downloads.openwrt.org/snapshots/targets/$TARGET"
-              echo "publish=false"
-            } >> "$GITHUB_OUTPUT"
-            ;;
-          esac
+            [ -n "$rel" ] || rel=$(curl -fsSL https://downloads.openwrt.org/releases/ | grep -oE "href=\"${SERIES//./\\.}\.[0-9]+/" \
+              | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n1)
+            [ -n "$rel" ] || { echo "::error::no OpenWrt $SERIES release yet: run by hand with release=snapshot"; exit 1; }
+            publish=false
+          fi
+          if [ "$rel" = snapshot ]; then
+            # OpenWrt main: moves on daily, so it's checked but never published
+            { echo "release=snapshot"; echo "ref=main"; echo "dl=https://downloads.openwrt.org/snapshots/targets/$TARGET"; echo "strict=false"; } >> "$GITHUB_OUTPUT"
+          else
+            echo "$rel" | grep -qxE '[0-9]+\.[0-9]+\.[0-9]+' || { echo "::error::$rel isn't an OpenWrt release number"; exit 1; }
+            curl -fsSI "https://downloads.openwrt.org/releases/$rel/targets/$TARGET/config.buildinfo" >/dev/null ||
+              { echo "::error::OpenWrt $rel isn't released for $TARGET"; exit 1; }
+            { echo "release=$rel"; echo "ref=v$rel"; echo "dl=https://downloads.openwrt.org/releases/$rel/targets/$TARGET"; echo "strict=true"; } >> "$GITHUB_OUTPUT"
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "OpenWrt $rel from $GITHUB_REF_NAME, publish=$publish"
 
       - name: Free disk space
-        if: steps.rel.outputs.skip != 'true'
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           df -h /
 
       - name: Build prerequisites
-        if: steps.rel.outputs.skip != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
             gettext git libncurses-dev libssl-dev python3-setuptools rsync swig unzip zlib1g-dev file wget zstd
 
       - name: OpenWrt, the patch and the kmod
-        if: steps.rel.outputs.skip != 'true'
         env:
           REF: ${{ steps.rel.outputs.ref }}
           DL: ${{ steps.rel.outputs.dl }}
@@ -144,7 +141,6 @@ jobs:
           grep -q '^CONFIG_PACKAGE_kmod-octeon-offload=y' .config
 
       - name: Build
-        if: steps.rel.outputs.skip != 'true'
         working-directory: openwrt
         run: |
           make -j"$(nproc)" download
@@ -152,10 +148,9 @@ jobs:
           df -h /
 
       - name: Same kernel as the official build
-        if: steps.rel.outputs.skip != 'true'
         env:
           DL: ${{ steps.rel.outputs.dl }}
-          PUBLISH: ${{ steps.rel.outputs.publish }}
+          STRICT: ${{ steps.rel.outputs.strict }}
         run: |
           bin=openwrt/bin/targets/$TARGET
           curl -fsSL "$DL/$(basename "$bin"/*.manifest)" -o official.manifest
@@ -164,13 +159,12 @@ jobs:
             echo "built:    $b"; echo "official: $a"
             if [ "$a" != "$b" ]; then
               # a snapshot moves on daily, so there it's only a note
-              [ "$PUBLISH" = true ] && { echo "::error::$p differs from the official release"; exit 1; }
+              [ "$STRICT" = true ] && { echo "::error::$p differs from the official release"; exit 1; }
               echo "::warning::$p differs from today's official snapshot"
             fi
           done
 
       - name: Collect the images
-        if: steps.rel.outputs.skip != 'true'
         run: |
           bin=openwrt/bin/targets/$TARGET
           mkdir out
@@ -180,26 +174,30 @@ jobs:
 
       # kept with the run too, so a failed publish doesn't lose the build
       - uses: actions/upload-artifact@v4
-        if: steps.rel.outputs.skip != 'true'
         with:
           name: er4-${{ steps.rel.outputs.release }}
           path: out/
           retention-days: 14
 
       - name: Publish
-        if: steps.rel.outputs.skip != 'true' && steps.rel.outputs.publish == 'true'
+        if: steps.rel.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
           REL: ${{ steps.rel.outputs.release }}
         run: |
           kernel=$(grep '^kernel - ' out/*.manifest | cut -d' ' -f3)
           notes="OpenWrt $REL for the Ubiquiti EdgeRouter 4 with patch 703 and kmod-octeon-offload.
           Kernel $kernel: the same as the official release, so packages and kmods from downloads.openwrt.org install.
-          Built from $GITHUB_REF_NAME at $(git -C src rev-parse --short HEAD)."
-          if gh release view "openwrt-$REL" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            # rebuilt (new code, or by hand): the files and the notes say which commit they're from now
-            gh release upload "openwrt-$REL" out/* --clobber -R "$GITHUB_REPOSITORY"
-            gh release edit "openwrt-$REL" --notes "$notes" -R "$GITHUB_REPOSITORY"
+          Built from $(git -C src rev-parse --short HEAD)."
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # the tag moved (a fix) or a rebuild by hand: the release becomes this build, and files
+            # it no longer has (an older kmod's apk, say) go
+            gh release upload "$TAG" out/* --clobber -R "$GITHUB_REPOSITORY"
+            for a in $(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name'); do
+              [ -e "out/$a" ] || gh release delete-asset "$TAG" "$a" -y -R "$GITHUB_REPOSITORY"
+            done
+            gh release edit "$TAG" --notes "$notes" -R "$GITHUB_REPOSITORY"
           else
-            gh release create "openwrt-$REL" out/* -R "$GITHUB_REPOSITORY" --title "OpenWrt $REL for the EdgeRouter 4" --notes "$notes" --target "$GITHUB_SHA"
+            gh release create "$TAG" out/* -R "$GITHUB_REPOSITORY" --verify-tag --title "OpenWrt $REL for the EdgeRouter 4" --notes "$notes"
           fi
