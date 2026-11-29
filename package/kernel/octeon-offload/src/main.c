@@ -40,6 +40,7 @@
 #include <linux/unaligned.h>
 #include <net/flow_offload.h>
 #include <net/ip.h>
+#include <net/netfilter/nf_flow_table.h>
 #include <net/pkt_cls.h>
 #include <asm/octeon/octeon.h>
 #include <asm/octeon/cvmx-wqe.h>
@@ -899,7 +900,19 @@ static int oo_setup_block(struct net_device *dev, struct Qdisc *sch,
 			return -ENOENT;
 		/* Only this flowtable's flows: another may be bound already */
 		oo_flows_purge(dev, 0, priv);
+		/*
+		 * flow_indr_block_cb_remove() moves the block_cb off the
+		 * flowtable's cb_list, which nf_flow_offload_tuple() walks
+		 * under flow_block_lock (read) in its offload workers. Without
+		 * the lock, a worker standing on it followed its next pointer
+		 * into bo's list head and called a NULL cb (an oops on fw4
+		 * reloads under load). For TC_SETUP_FT, data is the flowtable;
+		 * nothing on the unbind path holds its lock yet
+		 * (nf_flow_table_offload_setup() takes it after we return).
+		 */
+		down_write(&((struct nf_flowtable *)data)->flow_block_lock);
 		flow_indr_block_cb_remove(block_cb, bo);
+		up_write(&((struct nf_flowtable *)data)->flow_block_lock);
 		list_del(&block_cb->driver_list);
 		atomic64_inc(&oo_unbinds);
 		pr_info("%s: unbound from a flowtable\n", dev->name);
