@@ -13,9 +13,12 @@
  * Offloaded: IPv4 and IPv6 TCP/UDP flows between Octeon ports, with IPv4 NAT,
  * untagged or with one 802.1Q tag on either side (VLAN subinterfaces, VLAN
  * filtering bridges), and over PPPoE (in one tag or none) on either side;
- * and GRE (version 0, so not PPTP) passing through without NAT.
+ * and GRE (version 0, so not PPTP) passing through without NAT. In and
+ * out of bonds of Octeon ports too (balance-xor and 802.3ad, with the
+ * layer2, layer2+3 or layer3+4 hash), with the slave picked as the bond
+ * would.
  * Refused, so they stay in the software flowtable: stacked VLANs, tunnels,
- * IPv6 NAT, flows out of other devices.
+ * IPv6 NAT, flows out of other devices, other bond modes.
  *
  * Safe on several cores at once (octeon_ethernet.receive_group_order): the
  * counters are per CPU or atomic, flows are looked up under RCU, and the
@@ -48,6 +51,7 @@
 #include <linux/tcp.h>
 #include <linux/udp.h>
 #include <linux/unaligned.h>
+#include <net/bonding.h>
 #include <net/checksum.h>
 #include <net/flow_offload.h>
 #include <net/ip.h>
@@ -137,12 +141,13 @@ enum oo_refusal {
 	OO_R_ETH,		/* MAC address rewrite we can't read */
 	OO_R_NAT,		/* IPv4 NAT rewrite we can't read */
 	OO_R_IPV6_NAT,
-	OO_R_OUT_DEV,		/* leaves through something other than an Octeon port */
+	OO_R_OUT_DEV,		/* leaves through something other than an Octeon port or bond */
 	OO_R_ACTION,		/* other actions: tunnels */
 	OO_R_INCOMPLETE,	/* no way out, or not both MAC addresses */
 	OO_R_DUP_KEY,		/* another flow already has the same match */
 	OO_R_PPPOE,		/* PPPoE we don't handle: two sessions, tag inside */
 	OO_R_COOKIE,		/* the cookie isn't the tuple the rule was built from */
+	OO_R_BOND,		/* out of a bond we can't follow: mode, policy, slaves */
 	OO_R_MAX
 };
 
@@ -162,6 +167,7 @@ static const char * const oo_refusal_names[OO_R_MAX] = {
 	[OO_R_DUP_KEY] = "dup_key",
 	[OO_R_PPPOE] = "pppoe",
 	[OO_R_COOKIE] = "cookie",
+	[OO_R_BOND] = "bond",
 };
 
 static atomic64_t oo_refused_by[OO_R_MAX];
@@ -207,8 +213,13 @@ struct oo_flow {
 	u16 out_tci;			/* the tag it leaves with */
 	u32 out_pppoe;			/* OO_PPPOE | session ID, or 0 */
 	u16 mtu;			/* of the route out (ppp0's for PPPoE), or 0 */
-	struct net_device *out;
+	struct net_device *out;		/* an Octeon port, or a bond of them */
 	netdevice_tracker out_tracker;
+	/* Out of a bond: its slave for this flow, as bond_xmit_hash() picks */
+	bool bond;
+	u8 bond_mode;
+	u8 bond_policy;
+	u32 bond_hash;
 
 	/* Counted in the receive path, reported to nf_flowtable as deltas */
 	atomic64_t packets;
@@ -432,12 +443,37 @@ static void oo_nat_l4_csum(const struct oo_flow *flow, u8 *l4,
 		*sum = CSUM_MANGLED_0;
 }
 
+/*
+ * The slave of a bond (balance-xor or 802.3ad) a flow leaves through: the one
+ * bond_xmit_3ad_xor_slave_get() would pick, from the slaves the bond sends
+ * on now, so this follows link changes and failover. NULL if there's none,
+ * or the bond's setup changed since the flow was added.
+ */
+static struct net_device *oo_bond_slave(const struct oo_flow *flow)
+{
+	struct bonding *bond = netdev_priv(flow->out);
+	struct bond_up_slave *slaves;
+	struct net_device *dev;
+	unsigned int count;
+
+	if (READ_ONCE(bond->params.mode) != flow->bond_mode ||
+	    READ_ONCE(bond->params.xmit_policy) != flow->bond_policy)
+		return NULL;
+	slaves = rcu_dereference(bond->usable_slaves);
+	count = slaves ? READ_ONCE(slaves->count) : 0;
+	if (!count)
+		return NULL;
+	dev = slaves->arr[flow->bond_hash % count]->dev;
+	return oo_drv.is_port(dev) ? dev : NULL;
+}
+
 static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 				    struct cvmx_wqe *work, struct sk_buff *skb)
 {
 	struct oo_pcpu_stats *st = this_cpu_ptr(&oo_pcpu);
 	struct oo_key key = {};
 	struct oo_flow *flow;
+	struct net_device *out;
 	unsigned int len, mtu, max = ~0U, l3_offset = 0, encap;
 	__be16 *ports, proto = skb->protocol;
 	u8 *l3 = skb->data, *l4, *mac, *new_mac, *p;
@@ -468,6 +504,18 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 	}
 
 	key.iif = dev->ifindex;
+	if (netif_is_bond_slave(dev)) {
+		/*
+		 * nf_flowtable's flow comes in on the bond. Only from a slave
+		 * the bond takes input from (bond_handle_frame() drops the rest)
+		 */
+		struct net_device *master = netdev_master_upper_dev_get_rcu(dev);
+		struct slave *slave = bond_slave_get_rcu(dev);
+
+		if (!master || !slave || bond_is_slave_inactive(slave))
+			return CVM_OCT_RX_PASS;
+		key.iif = master->ifindex;
+	}
 	if (work->word2.s.vlan_valid) {
 		/* The driver leaves the tag in: skb->data is at the TCI */
 		if (proto != htons(ETH_P_8021Q))
@@ -546,6 +594,14 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 	 * Out over PPPoE, the port's MTU less the PPPoE header, and the
 	 * route's (ppp0's) if that's smaller.
 	 */
+	out = flow->out;
+	if (flow->bond) {
+		out = oo_bond_slave(flow);
+		if (unlikely(!out)) {
+			st->bypassed++;
+			return CVM_OCT_RX_PASS;
+		}
+	}
 	mtu = READ_ONCE(flow->out->mtu) - (flow->out_pppoe ? PPPOE_SES_HLEN : 0);
 	if (flow->mtu && flow->mtu < mtu)
 		mtu = flow->mtu;
@@ -629,7 +685,7 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 		WRITE_ONCE(flow->lastused, jiffies);
 
 	/* Frees the work and its buffers if it can't send them */
-	err = oo_drv.xmit(flow->out, work, 0, l3_offset);
+	err = oo_drv.xmit(out, work, 0, l3_offset);
 	if (unlikely(err))
 		st->tx_errors++;
 	else
@@ -819,6 +875,85 @@ static enum oo_refusal oo_parse_tuple(const struct flow_offload_tuple *t,
 }
 
 /*
+ * bond_xmit_hash() of the packets of @flow, as they leave (bond_eth_hash(),
+ * bond_flow_ip() and bond_ip_hash() for the layer2, layer2+3 and layer3+4
+ * policies). The bond sees a tag on top of it as skb metadata, not in the
+ * frame, so it isn't hashed; PPPoE isn't IP to it, so only its MACs are.
+ */
+static u32 oo_bond_hash(const struct oo_flow *flow, u8 policy)
+{
+	__be16 type = flow->out_pppoe ? htons(ETH_P_PPP_SES) :
+		      flow->key.l3 == 4 ? htons(ETH_P_IP) : htons(ETH_P_IPV6);
+	u32 eth = flow->eth[ETH_ALEN - 1] ^ flow->eth[2 * ETH_ALEN - 1] ^
+		  be16_to_cpu(type);
+	__be32 src, dst, ports;
+	u32 hash;
+
+	if (policy == BOND_XMIT_POLICY_LAYER2 || flow->out_pppoe)
+		return eth;
+	if (flow->key.l3 == 4) {
+		src = flow->src;
+		dst = flow->dst;
+	} else {
+		src = (__force __be32)ipv6_addr_hash((const struct in6_addr *)flow->key.src);
+		dst = (__force __be32)ipv6_addr_hash((const struct in6_addr *)flow->key.dst);
+	}
+	if (policy == BOND_XMIT_POLICY_LAYER23) {
+		hash = eth;
+	} else {
+		/* The ports as one word, as __skb_flow_get_ports() reads them */
+		ports = 0;
+		if (flow->key.proto != IPPROTO_GRE) {
+			memcpy(&ports, &flow->sport, 2);
+			memcpy((u8 *)&ports + 2, &flow->dport, 2);
+		}
+		hash = (__force u32)ports;
+	}
+	hash ^= (__force u32)dst ^ (__force u32)src;
+	hash ^= hash >> 16;
+	hash ^= hash >> 8;
+	return policy == BOND_XMIT_POLICY_LAYER34 ? hash >> 1 : hash;
+}
+
+/*
+ * Out of a bond: only one whose slaves are all Octeon ports, in a mode that
+ * picks the slave by hash (balance-xor, 802.3ad), with a hash we copy.
+ * Other modes (active-backup, round robin, alb/tlb) and the encap and
+ * vlan+srcmac policies stay in the software path.
+ */
+static enum oo_refusal oo_bond_parse(struct oo_flow *flow)
+{
+	struct bonding *bond = netdev_priv(flow->out);
+	struct bond_up_slave *slaves;
+	enum oo_refusal why = OO_OK;
+	unsigned int i;
+
+	flow->bond_mode = READ_ONCE(bond->params.mode);
+	flow->bond_policy = READ_ONCE(bond->params.xmit_policy);
+	if (flow->bond_mode != BOND_MODE_XOR &&
+	    flow->bond_mode != BOND_MODE_8023AD)
+		return OO_R_BOND;
+	if (flow->bond_policy != BOND_XMIT_POLICY_LAYER2 &&
+	    flow->bond_policy != BOND_XMIT_POLICY_LAYER23 &&
+	    flow->bond_policy != BOND_XMIT_POLICY_LAYER34)
+		return OO_R_BOND;
+
+	rcu_read_lock();
+	slaves = rcu_dereference(bond->all_slaves);
+	if (!slaves || !slaves->count)
+		why = OO_R_BOND;
+	for (i = 0; slaves && i < slaves->count; i++)
+		if (!oo_drv.is_port(slaves->arr[i]->dev))
+			why = OO_R_BOND;
+	rcu_read_unlock();
+	if (why != OO_OK)
+		return why;
+
+	flow->bond_hash = oo_bond_hash(flow, flow->bond_policy);
+	return OO_OK;
+}
+
+/*
  * Fill @flow from an nf_flowtable rule (and its tuple @t) for a flow
  * received on @in. Returns OO_OK, or why the flow can't be offloaded.
  */
@@ -929,7 +1064,11 @@ static enum oo_refusal oo_flow_parse(struct flow_rule *rule,
 		case FLOW_ACTION_REDIRECT:
 			if (flow->out)
 				return OO_R_ACTION;
-			if (!act->dev || !oo_drv.is_port(act->dev))
+			if (!act->dev)
+				return OO_R_OUT_DEV;
+			if (netif_is_bond_master(act->dev))
+				flow->bond = true;
+			else if (!oo_drv.is_port(act->dev))
 				return OO_R_OUT_DEV;
 			flow->out = act->dev;
 			break;
@@ -971,6 +1110,8 @@ static enum oo_refusal oo_flow_parse(struct flow_rule *rule,
 		return OO_R_NAT;
 	if (!flow->out || eth_seen != OO_ETH_ALL)
 		return OO_R_INCOMPLETE;
+	if (flow->bond)
+		return oo_bond_parse(flow);
 	return OO_OK;
 }
 
@@ -1318,7 +1459,12 @@ static int oo_indr_setup(struct net_device *dev, struct Qdisc *sch,
 			 void *type_data, void *data,
 			 void (*cleanup)(struct flow_block_cb *block_cb))
 {
-	if (!dev || !oo_drv.is_port(dev))
+	/*
+	 * A bond too (its slaves' packets are matched on it, see oo_rx()):
+	 * fw4 puts it in the flowtable itself, and refusing it would make the
+	 * flowtable's hardware offload fail on every port.
+	 */
+	if (!dev || (!oo_drv.is_port(dev) && !netif_is_bond_master(dev)))
 		return -EOPNOTSUPP;
 	if (type != TC_SETUP_FT)
 		return -EOPNOTSUPP;
@@ -1334,16 +1480,35 @@ static int oo_netdev_event(struct notifier_block *nb, unsigned long event,
 			   void *ptr)
 {
 	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+	struct netdev_notifier_changeupper_info *cu = ptr;
+	struct net_device *master;
 
 	switch (event) {
+	case NETDEV_CHANGEUPPER:
+		/* A port joins or leaves a bond */
+		if (netif_is_bond_master(cu->upper_dev))
+			oo_flows_purge_port(cu->upper_dev, 0);
+		break;
+	case NETDEV_BONDING_INFO:
+		/* A slave's state changes (802.3ad) */
+		master = netdev_master_upper_dev_get(dev);
+		if (master && netif_is_bond_master(master))
+			oo_flows_purge_port(master, 0);
+		break;
+	case NETDEV_BONDING_FAILOVER:
+	case NETDEV_CHANGEINFODATA:	/* a bond option changes */
+		if (netif_is_bond_master(dev))
+			oo_flows_purge_port(dev, 0);
+		break;
 	case NETDEV_DOWN:
 	case NETDEV_CHANGEADDR:
 	case NETDEV_CHANGEMTU:
 	case NETDEV_UNREGISTER:
-		if (oo_drv.is_port(dev))
+		if (oo_drv.is_port(dev) || netif_is_bond_master(dev))
 			oo_flows_purge_port(dev, 0);
 		else if (is_vlan_dev(dev) &&
-			 oo_drv.is_port(vlan_dev_priv(dev)->real_dev))
+			 (oo_drv.is_port(vlan_dev_priv(dev)->real_dev) ||
+			  netif_is_bond_master(vlan_dev_priv(dev)->real_dev)))
 			oo_flows_purge_port(vlan_dev_priv(dev)->real_dev,
 					    OO_TAGGED | vlan_dev_priv(dev)->vlan_id);
 		else if (dev->type == ARPHRD_PPP && atomic_read(&oo_nflows))
