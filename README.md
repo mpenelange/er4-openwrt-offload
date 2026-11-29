@@ -48,6 +48,19 @@ When a PPP device goes down or changes MTU, all PPPoE flows are dropped from the
 back through the software path. `pppoe_flows` in `/proc/octeon_offload` counts the ones received
 over PPPoE, and `to_stack_malformed` counts PPPoE packets whose headers didn't check out.
 
+## GRE
+
+fw4 only hands TCP and UDP flows to the flowtable (`meta l4proto { tcp, udp } flow add @ft`), so
+GRE passing through is never offered to any offload on a stock firewall. To offload it, add the
+rule yourself, e.g. in an fw4 include for the forward chain:
+
+```
+meta l4proto gre flow add @ft
+```
+
+Only GRE version 0 without NAT is offloaded (nf_flowtable's limit), between two hosts that both
+have public, un-NAT'd addresses or across a routed (not masqueraded) LAN.
+
 ## Bonding
 
 Bonding (kmod-bonding, unpatched) has no `ndo_fill_forward_path` in 6.12, so nf_flowtable hands
