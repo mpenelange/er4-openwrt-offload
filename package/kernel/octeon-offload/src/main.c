@@ -275,6 +275,8 @@ static atomic_t oo_npppoe = ATOMIC_INIT(0);	/* flows received over PPPoE */
 static DECLARE_BITMAP(oo_pip_ports, OO_PIP_PORTS);	/* port looked at */
 static u64 oo_pip_saved_tag[OO_PIP_PORTS], oo_pip_saved_cfg[OO_PIP_PORTS];
 static DECLARE_BITMAP(oo_pip_changed, OO_PIP_PORTS);	/* and changed */
+static DECLARE_BITMAP(oo_pip_tagged, OO_PIP_PORTS);	/* to mask 2 */
+static DECLARE_BITMAP(oo_pip_mixed, OO_PIP_PORTS);	/* and put back */
 
 static void oo_pip_mask_set(unsigned int mask, unsigned int offset,
 			    unsigned int len)
@@ -317,8 +319,27 @@ static void oo_pip_spread(struct cvmx_wqe *work, bool tagged)
 	union cvmx_pip_prt_cfgx cfg;
 	int port = cvmx_wqe_get_port(work);
 
-	if (port < 0 || port >= OO_PIP_PORTS || test_bit(port, oo_pip_ports) ||
-	    test_and_set_bit(port, oo_pip_ports))
+	if (port < 0 || port >= OO_PIP_PORTS)
+		return;
+	if (test_bit(port, oo_pip_ports)) {
+		/*
+		 * A mask only fits one layout: in the other, it picks bytes
+		 * that change from packet to packet (PPPoE length, IPv4
+		 * checksum, TCP sequence) and would spread a flow over the
+		 * cores. Tagged and untagged PPPoE on one port: put its
+		 * setting back (all PPPoE on one core again).
+		 */
+		if (test_bit(port, oo_pip_changed) &&
+		    tagged != test_bit(port, oo_pip_tagged) &&
+		    !test_and_set_bit(port, oo_pip_mixed)) {
+			cvmx_write_csr(CVMX_PIP_PRT_TAGX(port), oo_pip_saved_tag[port]);
+			cvmx_write_csr(CVMX_PIP_PRT_CFGX(port), oo_pip_saved_cfg[port]);
+			pr_info("PIP port %d has PPPoE with and without a tag: not spreading it\n",
+				port);
+		}
+		return;
+	}
+	if (test_and_set_bit(port, oo_pip_ports))
 		return;
 	tag.u64 = cvmx_read_csr(CVMX_PIP_PRT_TAGX(port));
 	cfg.u64 = cvmx_read_csr(CVMX_PIP_PRT_CFGX(port));
@@ -327,6 +348,8 @@ static void oo_pip_spread(struct cvmx_wqe *work, bool tagged)
 		return;
 	oo_pip_saved_tag[port] = tag.u64;
 	oo_pip_saved_cfg[port] = cfg.u64;
+	if (tagged)
+		set_bit(port, oo_pip_tagged);
 	set_bit(port, oo_pip_changed);
 	cfg.s.tag_inc = tagged ? OO_PIP_MASK_TAGGED : OO_PIP_MASK_UNTAGGED;
 	cvmx_write_csr(CVMX_PIP_PRT_CFGX(port), cfg.u64);
@@ -577,7 +600,14 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 		key.dport = ports[1];
 		break;
 	case IPPROTO_GRE:
-		/* Matched on addresses only; never NAT'd (see oo_flow_parse()) */
+		/*
+		 * Matched on addresses only; never NAT'd (see oo_flow_parse()).
+		 * PIP doesn't parse GRE: as nf_flow_tuple_ip(), only version 0
+		 * (PPTP's version 1 between the same hosts isn't this flow)
+		 * with its 4-byte header there.
+		 */
+		if (len < (l4 - l3) + 4 || (get_unaligned_be16(l4) & 7))
+			return CVM_OCT_RX_PASS;
 		break;
 	default:
 		return CVM_OCT_RX_PASS;
@@ -716,7 +746,19 @@ struct oo_block_priv {
 	struct list_head list;
 	struct net_device *dev;
 	void *flowtable;
+	/*
+	 * Set under oo_lock at unbind, before its flows are purged: a
+	 * REPLACE already in oo_flow_add() (nf_flowtable doesn't hold its
+	 * block lock against an indirect unbind) mustn't add one after.
+	 */
+	bool dying;
 };
+
+/*
+ * oo_block_priv_list: bind and unbind run under flow_indr_block_lock, but
+ * oo_block_release() under a flowtable's own lock.
+ */
+static DEFINE_MUTEX(oo_block_lock);
 
 static LIST_HEAD(oo_block_priv_list);
 static LIST_HEAD(oo_block_cb_list);
@@ -1192,6 +1234,12 @@ static int oo_flow_add(struct oo_block_priv *priv, struct flow_cls_offload *f)
 	}
 
 	mutex_lock(&oo_lock);
+	if (priv->dying) {
+		mutex_unlock(&oo_lock);
+		kfree(flow);
+		atomic64_dec(&oo_offered);
+		return -EOPNOTSUPP;
+	}
 	err = rhashtable_lookup_insert_fast(&oo_cookies, &flow->cookie_node,
 					    oo_cookie_params);
 	if (err == -EEXIST) {
@@ -1267,9 +1315,15 @@ static void oo_flow_stats(struct oo_block_priv *priv,
 	if (flow) {
 		packets = atomic64_read(&flow->packets);
 		bytes = atomic64_read(&flow->bytes);
+		/*
+		 * lastused only with new packets: nf_flowtable sets the flow's
+		 * timeout from it, and an old one would cut short a flow whose
+		 * packets take the software path now (too big, no slave).
+		 */
 		flow_stats_update(&f->stats, bytes - flow->reported_bytes,
 				  packets - flow->reported_packets, 0,
-				  READ_ONCE(flow->lastused),
+				  packets != flow->reported_packets ?
+				  READ_ONCE(flow->lastused) : 0,
 				  FLOW_ACTION_HW_STATS_IMMEDIATE);
 		flow->reported_packets = packets;
 		flow->reported_bytes = bytes;
@@ -1384,7 +1438,9 @@ static void oo_block_release(void *cb_priv)
 {
 	struct oo_block_priv *priv = cb_priv;
 
+	mutex_lock(&oo_block_lock);
 	list_del(&priv->list);
+	mutex_unlock(&oo_block_lock);
 	kfree(priv);
 }
 
@@ -1400,20 +1456,27 @@ static int oo_setup_block(struct net_device *dev, struct Qdisc *sch,
 
 	switch (bo->command) {
 	case FLOW_BLOCK_BIND:
-		if (oo_block_priv_lookup(dev, data))
-			return -EBUSY;
 		priv = kzalloc(sizeof(*priv), GFP_KERNEL);
 		if (!priv)
 			return -ENOMEM;
 		priv->dev = dev;
 		priv->flowtable = data;
+		mutex_lock(&oo_block_lock);
+		if (oo_block_priv_lookup(dev, data)) {
+			mutex_unlock(&oo_block_lock);
+			kfree(priv);
+			return -EBUSY;
+		}
 		list_add(&priv->list, &oo_block_priv_list);
+		mutex_unlock(&oo_block_lock);
 
 		block_cb = flow_indr_block_cb_alloc(oo_flow_cb, priv, priv,
 						    oo_block_release, bo, dev,
 						    sch, data, NULL, cleanup);
 		if (IS_ERR(block_cb)) {
+			mutex_lock(&oo_block_lock);
 			list_del(&priv->list);
+			mutex_unlock(&oo_block_lock);
 			kfree(priv);
 			return PTR_ERR(block_cb);
 		}
@@ -1423,12 +1486,18 @@ static int oo_setup_block(struct net_device *dev, struct Qdisc *sch,
 		pr_info("%s: bound to a flowtable\n", dev->name);
 		return 0;
 	case FLOW_BLOCK_UNBIND:
+		mutex_lock(&oo_block_lock);
 		priv = oo_block_priv_lookup(dev, data);
+		mutex_unlock(&oo_block_lock);
 		if (!priv)
 			return -ENOENT;
 		block_cb = flow_block_cb_lookup(bo->block, oo_flow_cb, priv);
 		if (!block_cb)
 			return -ENOENT;
+		/* No flow added after the purge (see oo_block_priv.dying) */
+		mutex_lock(&oo_lock);
+		priv->dying = true;
+		mutex_unlock(&oo_lock);
 		/* Only this flowtable's flows: another may be bound already */
 		oo_flows_purge(oo_match_owner, priv);
 		/*
