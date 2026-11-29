@@ -7,8 +7,9 @@ nf_flowtable (fw4 `flow_offloading_hw`). The kernel's vermagic stays the same as
 release, so official packages and kmods still install.
 
 Offloads IPv4/IPv6 TCP and UDP between the ethernet ports, IPv4 NAT, single 802.1Q tags, and
-PPPoE (IPv4 and IPv6, untagged or in one tag) on either side. IPv6 NAT, tunnels and so on stay in
-the software path.
+PPPoE (IPv4 and IPv6, untagged or in one tag) on either side, and GRE passing through (version 0,
+without NAT: what nf_flowtable offers). IPv6 NAT, PPTP, tunnels ending on the router and so on stay
+in the software path.
 
 ## Build
 

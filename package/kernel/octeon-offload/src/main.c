@@ -12,7 +12,8 @@
  *
  * Offloaded: IPv4 and IPv6 TCP/UDP flows between Octeon ports, with IPv4 NAT,
  * untagged or with one 802.1Q tag on either side (VLAN subinterfaces, VLAN
- * filtering bridges), and over PPPoE (in one tag or none) on either side.
+ * filtering bridges), and over PPPoE (in one tag or none) on either side;
+ * and GRE (version 0, so not PPTP) passing through without NAT.
  * Refused, so they stay in the software flowtable: stacked VLANs, tunnels,
  * IPv6 NAT, flows out of other devices.
  *
@@ -130,7 +131,7 @@ enum oo_refusal {
 	OO_R_FULL,		/* max_flows reached */
 	OO_R_NOMEM,
 	OO_R_MATCH,		/* matches on more than we handle: stacked VLAN, tunnel */
-	OO_R_PROTO,		/* not TCP or UDP */
+	OO_R_PROTO,		/* not TCP, UDP or GRE */
 	OO_R_L3,		/* neither IPv4 nor IPv6 */
 	OO_R_VLAN,		/* not a single 802.1Q tag, or popped/pushed oddly */
 	OO_R_ETH,		/* MAC address rewrite we can't read */
@@ -178,7 +179,7 @@ struct oo_key {
 	__be16 dport;
 	int iif;
 	u8 l3;			/* 4 or 6 */
-	u8 proto;		/* IPPROTO_TCP or IPPROTO_UDP */
+	u8 proto;		/* IPPROTO_TCP, _UDP or _GRE (ports 0) */
 	u16 vlan;		/* OO_TAGGED | VLAN ID, or 0 if untagged */
 	u32 pppoe;		/* OO_PPPOE | session ID, or 0 if not PPPoE */
 };
@@ -404,6 +405,8 @@ static bool oo_ip_ok(const u8 *l3, u8 l3proto, unsigned int max)
 		l4min += sizeof(struct tcphdr);
 	else if (proto == IPPROTO_UDP)
 		l4min += sizeof(struct udphdr);
+	else if (proto == IPPROTO_GRE)
+		l4min += 4;		/* flags, version and protocol */
 	return len >= l4min && len <= max;
 }
 
@@ -448,10 +451,10 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 		return CVM_OCT_RX_PASS;
 
 	/*
-	 * PIP has parsed the packet: only unfragmented TCP/UDP with good
-	 * checksums and at most one VLAN tag, in one buffer (the skb is that
-	 * buffer, so rewriting it rewrites what PKO sends), addressed to us.
-	 * PPPoE isn't IP to PIP: oo_ip_ok() checks it instead.
+	 * PIP has parsed the packet: only unfragmented IP with good checksums
+	 * (TCP/UDP: tcp_or_udp, below) and at most one VLAN tag, in one buffer
+	 * (the skb is that buffer, so rewriting it rewrites what PKO sends),
+	 * addressed to us. PPPoE isn't IP to PIP: oo_ip_ok() checks it instead.
 	 */
 	if (work->word2.s.bufs != 1 || work->word2.s.vlan_stacked ||
 	    skb->pkt_type != PACKET_HOST)
@@ -460,7 +463,7 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 		if (!atomic_read(&oo_npppoe))
 			return CVM_OCT_RX_PASS;
 	} else if (work->word2.s.IP_exc || work->word2.s.L4_error ||
-		   work->word2.s.is_frag || !work->word2.s.tcp_or_udp) {
+		   work->word2.s.is_frag) {
 		return CVM_OCT_RX_PASS;
 	}
 
@@ -510,18 +513,27 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 		return CVM_OCT_RX_PASS;
 	}
 
-	if (key.proto == IPPROTO_TCP) {
-		struct tcphdr *th = (struct tcphdr *)l4;
-
+	ports = (__be16 *)l4;
+	switch (key.proto) {
+	case IPPROTO_TCP:
 		/* Connection tracking sees connections start and end */
-		if (th->syn || th->fin || th->rst)
+		if (((struct tcphdr *)l4)->syn || ((struct tcphdr *)l4)->fin ||
+		    ((struct tcphdr *)l4)->rst)
 			return CVM_OCT_RX_PASS;
-	} else if (key.proto != IPPROTO_UDP) {
+		fallthrough;
+	case IPPROTO_UDP:
+		/* PIP checked the L4 checksum only if it saw TCP/UDP */
+		if (!pppoe_in && !work->word2.s.tcp_or_udp)
+			return CVM_OCT_RX_PASS;
+		key.sport = ports[0];
+		key.dport = ports[1];
+		break;
+	case IPPROTO_GRE:
+		/* Matched on addresses only; never NAT'd (see oo_flow_parse()) */
+		break;
+	default:
 		return CVM_OCT_RX_PASS;
 	}
-	ports = (__be16 *)l4;
-	key.sport = ports[0];
-	key.dport = ports[1];
 
 	/* The driver calls us under rcu_read_lock() */
 	flow = rhashtable_lookup(&oo_flows, &key, oo_flow_params);
@@ -829,15 +841,28 @@ static enum oo_refusal oo_flow_parse(struct flow_rule *rule,
 	if (dissector->used_keys & ~OO_KEYS)
 		return OO_R_MATCH;
 	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL) ||
-	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC) ||
-	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS))
+	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC))
 		return OO_R_MATCH;
 	flow->key.iif = in->ifindex;
 
 	flow_rule_match_basic(rule, &basic);
-	if (basic.key->ip_proto != IPPROTO_TCP &&
-	    basic.key->ip_proto != IPPROTO_UDP)
+	switch (basic.key->ip_proto) {
+	case IPPROTO_TCP:
+	case IPPROTO_UDP:
+		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS))
+			return OO_R_MATCH;
+		break;
+	case IPPROTO_GRE:
+		/*
+		 * GRE version 0 without NAT (nft_flow_offload_eval()), matched
+		 * on addresses and protocol only: ports stay 0
+		 */
+		if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS))
+			return OO_R_MATCH;
+		break;
+	default:
 		return OO_R_PROTO;
+	}
 	flow->key.proto = basic.key->ip_proto;
 
 	flow_rule_match_control(rule, &control);
@@ -869,9 +894,11 @@ static enum oo_refusal oo_flow_parse(struct flow_rule *rule,
 		flow->key.vlan = OO_TAGGED | vlan.key->vlan_id;
 	}
 
-	flow_rule_match_ports(rule, &ports);
-	flow->key.sport = ports.key->src;
-	flow->key.dport = ports.key->dst;
+	if (flow->key.proto != IPPROTO_GRE) {
+		flow_rule_match_ports(rule, &ports);
+		flow->key.sport = ports.key->src;
+		flow->key.dport = ports.key->dst;
+	}
 
 	why = oo_parse_tuple(t, flow);
 	if (why != OO_OK)
@@ -939,6 +966,9 @@ static enum oo_refusal oo_flow_parse(struct flow_rule *rule,
 
 	if (popped != !!flow->key.vlan)
 		return OO_R_VLAN;
+	/* GRE has no ports to rewrite, and its NAT needs PPTP's call IDs */
+	if (flow->nat && flow->key.proto == IPPROTO_GRE)
+		return OO_R_NAT;
 	if (!flow->out || eth_seen != OO_ETH_ALL)
 		return OO_R_INCOMPLETE;
 	return OO_OK;
