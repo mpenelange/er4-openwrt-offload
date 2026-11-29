@@ -1,5 +1,8 @@
-# Builds the EdgeRouter 4 image: OpenWrt's own config plus patch 703 and kmod-octeon-offload, and
-# the kmod-octeon-crypto-aes apks.
+# Builds the EdgeRouter 4 image: OpenWrt's own config plus patch 703, nothing else in the kernel
+# and no kmods. The kmods come from their own releases and apk feed (kmod.yml); the image carries
+# that feed and its public key (keys/er4-offload.pem), so after flashing
+#   apk update && apk add kmod-octeon-offload
+# turns the offload on.
 #
 # main is where development happens. A push there builds the newest OpenWrt release of
 # SERIES and keeps the images with the run (a test build, never published). The patch comes
@@ -12,10 +15,11 @@
 #   git tag -f openwrt-25.12.6 && git push -f origin openwrt-25.12.6
 #
 # Weekly: when OpenWrt has a new point release of a series that has tags here, it tags the
-# newest tag's commit for it (code already released, not main's) and builds it. By hand: on a
+# newest tag's commit for it (code already released, not main's) and builds it. Publishing starts
+# kmod.yml, which builds the kmods for every release with a tag. By hand: on a
 # tag, rebuild that release; on main, a test build of any release, or of OpenWrt main (a
 # snapshot, an early warning for the next kernel).
-name: Build
+name: Image
 
 on:
   workflow_dispatch:
@@ -27,7 +31,7 @@ on:
     branches: [ main ]
     # paths only apply to branches; a tag push always builds
     tags: [ 'openwrt-*' ]
-    paths: [ 'patches/**', 'package/**', '.github/workflows/build.yml' ]
+    paths: [ 'patches/**', 'keys/**', '.github/workflows/image.yml' ]
   schedule:
     - cron: '17 5 * * 1'
 
@@ -64,7 +68,7 @@ jobs:
             echo "$series: OpenWrt $newest is out; tagging openwrt-$last's commit $sha"
             gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/openwrt-$newest" -f sha="$sha" >/dev/null
             # a tag made with this token starts no workflow by itself
-            gh workflow run build.yml -R "$GITHUB_REPOSITORY" --ref "openwrt-$newest"
+            gh workflow run image.yml -R "$GITHUB_REPOSITORY" --ref "openwrt-$newest"
           done
 
   build:
@@ -115,10 +119,11 @@ jobs:
           sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
             gettext git libncurses-dev libssl-dev python3-setuptools rsync swig unzip zlib1g-dev file wget zstd
 
-      - name: OpenWrt, the patch and the kmod
+      - name: OpenWrt and the patch
         env:
           REF: ${{ steps.rel.outputs.ref }}
           DL: ${{ steps.rel.outputs.dl }}
+          REL: ${{ steps.rel.outputs.release }}
         run: |
           # a full clone: base-files numbers itself by counting commits
           git clone --branch "$REF" https://github.com/openwrt/openwrt.git openwrt
@@ -128,7 +133,13 @@ jobs:
           echo "OpenWrt $REF builds octeon with kernel $kv"
           [ -d "../src/patches/octeon-$kv" ] || { echo "::error::no patch for kernel $kv: patches/octeon-$kv/ is missing (port patch 703 first)"; exit 1; }
           cp ../src/patches/octeon-$kv/*.patch "target/linux/octeon/patches-$kv/"
-          cp -r ../src/package/kernel/octeon-offload ../src/package/kernel/octeon-crypto-aes package/kernel/
+          # The kmod feed and its key (files in the image, not kernel config)
+          mkdir -p files/etc/apk/keys files/etc/apk/repositories.d
+          cp ../src/keys/er4-offload.pem files/etc/apk/keys/
+          if [ "$REL" != snapshot ]; then
+            echo "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/$REL/packages.adb" \
+              > files/etc/apk/repositories.d/er4-offload.list
+          fi
           ./scripts/feeds update -a
           ./scripts/feeds install -a
           curl -fsSL "$DL/config.buildinfo" -o .config
@@ -136,15 +147,11 @@ jobs:
           # touch the kernel config is turned off: the SDK, ImageBuilder, toolchain tarball and
           # all userspace packages (hours of building nobody here uses).
           sed -i -e '/^CONFIG_SDK=/d' -e '/^CONFIG_IB=/d' -e '/^CONFIG_MAKE_TOOLCHAIN=/d' -e '/^CONFIG_ALL_NONSHARED=/d' .config
-          # The crypto kmods are built (published apks), not put in the image
-          printf '%s\n' 'CONFIG_PACKAGE_kmod-octeon-offload=y' 'CONFIG_PACKAGE_kmod-octeon-crypto-aes=m' \
-            'CONFIG_PACKAGE_kmod-octeon-crypto-aes-test=m' '# CONFIG_SDK is not set' '# CONFIG_IB is not set' \
+          printf '%s\n' '# CONFIG_SDK is not set' '# CONFIG_IB is not set' \
             '# CONFIG_MAKE_TOOLCHAIN is not set' '# CONFIG_ALL_NONSHARED is not set' >> .config
           make defconfig
-          grep -q '^CONFIG_PACKAGE_kmod-octeon-offload=y' .config
-          grep -q '^CONFIG_PACKAGE_kmod-octeon-crypto-aes=m' .config
 
-      - name: Build
+      - name: Image
         working-directory: openwrt
         run: |
           make -j"$(nproc)" download
@@ -193,7 +200,6 @@ jobs:
           bin=openwrt/bin/targets/$TARGET
           mkdir out
           cp "$bin"/*ubnt_edgerouter-4-squashfs-sysupgrade.tar "$bin"/*ubnt_edgerouter-4-initramfs-kernel.bin "$bin"/*.manifest out/
-          cp "$bin"/packages/kmod-octeon-offload-*.apk "$bin"/packages/kmod-octeon-crypto-aes-*.apk out/
           (cd out && sha256sum * > sha256sums)
 
       # kept with the run too, so a failed publish doesn't lose the build
@@ -211,8 +217,11 @@ jobs:
           REL: ${{ steps.rel.outputs.release }}
         run: |
           kernel=$(grep '^kernel - ' out/*.manifest | cut -d' ' -f3)
-          notes="OpenWrt $REL for the Ubiquiti EdgeRouter 4 with patch 703 and kmod-octeon-offload.
+          notes="OpenWrt $REL for the Ubiquiti EdgeRouter 4: the official build with patch 703 (the driver hooks the offload needs), nothing else.
           Kernel $kernel: the same as the official release, so packages and kmods from downloads.openwrt.org install.
+
+          The offload itself is a kmod, from the feed this image carries: \`apk update && apk add kmod-octeon-offload\`. Every kmod version is also a release here (octeon-offload-r*). After a sysupgrade, install it again.
+
           Built from $(git -C src rev-parse --short HEAD)."
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             # the tag moved (a fix) or a rebuild by hand: the release becomes this build, and files
@@ -225,3 +234,5 @@ jobs:
           else
             gh release create "$TAG" out/* -R "$GITHUB_REPOSITORY" --verify-tag --title "OpenWrt $REL for the EdgeRouter 4" --notes "$notes"
           fi
+          # kmods for this release's kernel, and the feed it points at
+          gh workflow run kmod.yml -R "$GITHUB_REPOSITORY" --ref main

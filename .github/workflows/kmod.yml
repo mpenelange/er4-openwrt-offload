@@ -1,0 +1,217 @@
+# Builds the kmods (kmod-octeon-offload, kmod-octeon-crypto-aes) with the official OpenWrt SDK
+# for every OpenWrt release that has an image here (an openwrt-<version> tag), publishes each
+# new kmod version as its own release, and serves all of them as a signed apk feed on GitHub
+# Pages.
+#
+# The image's kernel is the official one (image.yml checks it), so kmods built with the official
+# SDK fit it. The SDK's kernel tree only lacks patch 703's header: the kmod reaches the patched
+# driver through symbol_get(), so the header is all it needs.
+#
+# Releases never change once published: octeon-offload-r<N> (N is kmod-octeon-offload's
+# PKG_RELEASE) holds that version's apks for every OpenWrt release, so any version can be
+# installed again. A build whose version is already released only adds apks that release lacks
+# (a new OpenWrt release); changed code needs a new PKG_RELEASE.
+#
+# The feed: <pages>/<openwrt version>/packages.adb, signed with FEED_SIGN_KEY (the public key
+# is keys/er4-offload.pem, which the images carry), listing every published version.
+name: kmods
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths: [ 'package/**', 'patches/**', 'keys/**', '.github/workflows/kmod.yml' ]
+
+concurrency:
+  group: kmods
+  cancel-in-progress: false
+
+env:
+  TARGET: octeon/generic
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  releases:
+    runs-on: ubuntu-24.04
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+      version: ${{ steps.list.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: list
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # OpenWrt releases with an image here
+          rels=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/openwrt-" -q '.[].ref' |
+            sed 's|^refs/tags/openwrt-||' | grep -xE '[0-9]+\.[0-9]+\.[0-9]+' | sort -V)
+          [ -n "$rels" ] || { echo "::error::no openwrt-<version> tags: no image to build kmods for"; exit 1; }
+          echo "list=$(echo "$rels" | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
+          echo "version=$(sed -n 's/^PKG_RELEASE:=//p' package/kernel/octeon-offload/Makefile)" >> "$GITHUB_OUTPUT"
+          echo "OpenWrt releases: $rels"
+
+  build:
+    needs: releases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        rel: ${{ fromJson(needs.releases.outputs.list) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src
+
+      - name: SDK
+        env:
+          REL: ${{ matrix.rel }}
+        run: |
+          dl=https://downloads.openwrt.org/releases/$REL/targets/$TARGET
+          sdk=$(curl -fsSL "$dl/sha256sums" | grep -oE 'openwrt-sdk-[^ ]*\.tar\.zst' | head -n1)
+          [ -n "$sdk" ] || { echo "::error::no SDK for OpenWrt $REL"; exit 1; }
+          curl -fsSLO "$dl/$sdk"
+          curl -fsSL "$dl/sha256sums" | grep " \*\?$sdk\$" | sha256sum -c -
+          mkdir sdk && tar --zstd -xf "$sdk" -C sdk --strip-components=1 && rm "$sdk"
+          # The kernel ABI the kmods are built for, as in the official kmods feed
+          # (kernel 6.12.112~<vermagic>-r1 is kmods/6.12.112-1-<vermagic>)
+          curl -fsSL "$dl/packages/index.json" | sed -n 's/^ *"kernel": *"\([^"]*\)".*/\1/p' > kernel.txt
+          echo "OpenWrt $REL kernel $(cat kernel.txt)"
+
+      - name: Build
+        working-directory: sdk
+        run: |
+          kdir=$(echo build_dir/target-*/linux-*/linux-*)
+          kv=$(sed -n 's/^KERNEL_PATCHVER:=//p' target/linux/octeon/Makefile 2>/dev/null || true)
+          [ -n "$kv" ] || kv=$(basename "$kdir" | sed 's/^linux-\([0-9]*\.[0-9]*\).*/\1/')
+          [ -d "../src/patches/octeon-$kv" ] || { echo "::error::no patch for kernel $kv: patches/octeon-$kv/ is missing"; exit 1; }
+          # Only patch 703's header (see the top of this file)
+          (cd "$kdir" && git apply --include='arch/mips/include/asm/octeon/octeon-ethernet-offload.h' "$GITHUB_WORKSPACE"/src/patches/octeon-$kv/*.patch)
+          test -f "$kdir/arch/mips/include/asm/octeon/octeon-ethernet-offload.h"
+          cp -r ../src/package/kernel/octeon-offload ../src/package/kernel/octeon-crypto-aes package/
+          ./scripts/feeds update base >/dev/null
+          ./scripts/feeds install -p base -a >/dev/null
+          printf '%s\n' CONFIG_PACKAGE_kmod-octeon-offload=m CONFIG_PACKAGE_kmod-octeon-crypto-aes=m \
+            CONFIG_PACKAGE_kmod-octeon-crypto-aes-test=m '# CONFIG_ALL_KMODS is not set' '# CONFIG_ALL is not set' >> .config
+          make defconfig >/dev/null
+          make package/octeon-offload/compile package/octeon-crypto-aes/compile -j"$(nproc)" ||
+            make package/octeon-offload/compile package/octeon-crypto-aes/compile -j1 V=s
+          mkdir ../out
+          find bin -name 'kmod-octeon-*.apk' -exec cp {} ../out/ \;
+          ls -la ../out
+
+      - name: Kernel dependency matches the official kernel
+        run: |
+          want=$(cat kernel.txt)
+          for a in out/kmod-octeon-offload-*.apk out/kmod-octeon-crypto-aes-[0-9]*.apk; do
+            dep=$(sdk/staging_dir/host/bin/apk adbdump --allow-untrusted "$a" 2>/dev/null | grep -oE 'kernel[=~][^ ]*' | head -n1)
+            echo "$(basename "$a"): depends on $dep"
+            case "$dep" in *"$want"*) ;; *) echo "::error::$(basename "$a") isn't built for kernel $want"; exit 1 ;; esac
+          done
+
+      # apk-tools and the release's apks, for the publish job
+      - name: Collect
+        env:
+          REL: ${{ matrix.rel }}
+        run: |
+          mkdir -p art/tools
+          cp kernel.txt art/
+          cp out/*.apk art/
+          cp -a sdk/staging_dir/host/bin/apk art/tools/
+          # apk's shared libraries from the SDK's host staging, if it isn't static
+          { ldd sdk/staging_dir/host/bin/apk || true; } | awk '/staging_dir/ { print $3 }' | xargs -r cp -t art/tools/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kmods-${{ matrix.rel }}
+          path: art/
+          retention-days: 14
+
+  publish:
+    needs: [ releases, build ]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: art
+
+      - name: Release octeon-offload-r${{ needs.releases.outputs.version }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          N: ${{ needs.releases.outputs.version }}
+        run: |
+          tag=octeon-offload-r$N
+          mkdir new
+          for d in art/kmods-*; do cp "$d"/*.apk new/; done
+          if gh release view "$tag" >/dev/null 2>&1; then
+            # Published files never change: only add what the release lacks (a new OpenWrt release)
+            have=$(gh release view "$tag" --json assets -q '.assets[].name')
+            for f in new/*.apk; do
+              if echo "$have" | grep -qx "$(basename "$f")"; then
+                echo "$(basename "$f") is already in $tag (a code change needs a new PKG_RELEASE)"
+              else
+                gh release upload "$tag" "$f"
+              fi
+            done
+          else
+            rels=$(for d in art/kmods-*; do echo "OpenWrt ${d#art/kmods-} (kernel $(cat "$d/kernel.txt"))"; done)
+            notes="kmod-octeon-offload r$N, with kmod-octeon-crypto-aes, for:
+          $rels
+
+          Needs an image with patch 703 (the openwrt-<version> releases here). On a stock kernel the offload kmod loads and offloads nothing.
+
+          From the feed the images carry: \`apk update && apk add kmod-octeon-offload\` (this version: \`apk add kmod-octeon-offload=<kernel>-r$N\`). Or the file: \`apk add --allow-untrusted kmod-octeon-offload-<kernel>-r$N.apk\`.
+
+          Built from $(git rev-parse --short HEAD)."
+            gh release create "$tag" new/*.apk --target "$GITHUB_SHA" --latest=false \
+              --title "kmod-octeon-offload r$N" --notes "$notes"
+          fi
+
+      - name: Feed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ secrets.FEED_SIGN_KEY }}
+        run: |
+          # Every published version of every kmod, from the octeon-offload-r* releases
+          mkdir all site
+          for t in $(gh release list --limit 200 --json tagName -q '.[].tagName' | grep '^octeon-offload-r'); do
+            gh release download "$t" -p '*.apk' -D all --skip-existing
+          done
+          umask 077; printf '%s\n' "$KEY" > feed.key; umask 022
+          for d in art/kmods-*; do
+            rel=${d#art/kmods-}
+            kernel=$(cat "$d/kernel.txt")
+            kver=${kernel%%~*}
+            apk="env LD_LIBRARY_PATH=$PWD/$d/tools $PWD/$d/tools/apk"
+            mkdir "site/$rel"
+            # this OpenWrt release's kernel: its file names carry the kernel version
+            cp all/kmod-octeon-*-"$kver"-r*.apk "site/$rel/"
+            (cd "site/$rel" && $apk mkndx --allow-untrusted --sign "$OLDPWD/feed.key" --output packages.adb *.apk)
+            ls -la "site/$rel"
+          done
+          rm -f feed.key
+          cp keys/er4-offload.pem site/
+          base="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}"
+          {
+            echo '<!doctype html><meta charset="utf-8"><title>EdgeRouter 4 offload kmods</title>'
+            echo '<h1>kmod-octeon-offload apk feed</h1><p>Signing key: <a href="er4-offload.pem">er4-offload.pem</a></p><ul>'
+            for d in site/*/; do r=$(basename "$d"); echo "<li>OpenWrt $r: <code>$base/$r/packages.adb</code> (<a href=\"$r/\">files</a>)</li>"; done
+            echo '</ul>'
+          } > site/index.html
+          for d in site/*/; do
+            (cd "$d" && { echo '<!doctype html><meta charset="utf-8"><ul>'; for f in *; do echo "<li><a href=\"$f\">$f</a></li>"; done; echo '</ul>'; } > index.html)
+          done
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4

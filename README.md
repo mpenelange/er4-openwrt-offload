@@ -11,30 +11,62 @@ PPPoE (IPv4 and IPv6, untagged or in one tag) on either side, and GRE passing th
 without NAT: what nf_flowtable offers), also in and out of bonds of the ethernet ports. IPv6 NAT,
 PPTP, tunnels ending on the router and so on stay in the software path.
 
+## Install
+
+1. Flash the image from the `openwrt-<version>` release (sysupgrade as usual). It is the official
+   OpenWrt build plus patch 703 (the driver hooks), with the same kernel, so official packages and
+   kmods install as usual. It carries this project's kmod feed and its signing key.
+2. Install the offload: `apk update && apk add kmod-octeon-offload`. Counters are in
+   `/proc/octeon_offload`. For IPsec, also `apk add kmod-octeon-crypto-aes`.
+
+Every kmod version stays available: each is its own release (`octeon-offload-r<N>`), and the feed
+lists them all, so going back is `apk add kmod-octeon-offload=<kernel>-r<N>` (e.g.
+`=6.12.112-r7`). A sysupgrade drops apk-installed packages: install the kmod again afterwards.
+
+The feed is at `https://mpenelange.github.io/er4-openwrt-offload/<openwrt version>/packages.adb`,
+signed with [keys/er4-offload.pem](keys/er4-offload.pem). On an image without it:
+
+```sh
+wget -O /etc/apk/keys/er4-offload.pem https://mpenelange.github.io/er4-openwrt-offload/er4-offload.pem
+echo https://mpenelange.github.io/er4-openwrt-offload/25.12.6/packages.adb > /etc/apk/repositories.d/er4-offload.list
+```
+
 ## Build
+
+CI does both (`.github/workflows/`): `image.yml` builds the image, `kmod.yml` the kmods. Development
+happens on main. A push there builds a test image (kept with the run) and the kmods; a kmod whose
+`PKG_RELEASE` isn't released yet is published as `octeon-offload-r<N>` and added to the feed. A
+tag `openwrt-<version>` publishes the image for that OpenWrt release.
+
+The image, by hand:
 
 ```sh
 git clone --branch v25.12.6 https://github.com/openwrt/openwrt.git
 cd openwrt
 cp ../er4-openwrt-offload/patches/octeon-6.12/*.patch target/linux/octeon/patches-6.12/
-cp -r ../er4-openwrt-offload/package/kernel/octeon-offload ../er4-openwrt-offload/package/kernel/octeon-crypto-aes package/kernel/
 ./scripts/feeds update -a && ./scripts/feeds install -a
 curl -fLo .config https://downloads.openwrt.org/releases/25.12.6/targets/octeon/generic/config.buildinfo
-echo CONFIG_PACKAGE_kmod-octeon-offload=y >> .config
-echo CONFIG_PACKAGE_kmod-octeon-crypto-aes=m >> .config
 make defconfig && make -j$(nproc) IGNORE_ERRORS=m
 ```
 
-The kernel's vermagic must match the official one, or official kmods won't install:
+The kernel's vermagic must match the official one, or official kmods (and ours) won't install:
 `cat build_dir/target-*/linux-octeon_generic/linux-*/.vermagic` must print the hash after the
 `~` in the `kernel` entry of the release's `targets/octeon/generic/packages/index.json`.
 
-Install the sysupgrade image as usual. Counters are in `/proc/octeon_offload`.
+The kmods, with the official SDK (`openwrt-sdk-25.12.6-octeon-generic_*.tar.zst`): the SDK's
+kernel only lacks patch 703's header, which is all the kmod needs (it reaches the driver through
+`symbol_get()`):
 
-Ready-built images and the kmod for each 25.12 release are on the
-[releases page](https://github.com/mpenelange/er4-openwrt-offload/releases), built by
-`.github/workflows/build.yml`. Development happens on main, whose builds are kept with the CI
-run for testing; a tag `openwrt-<version>` marks the code released for that OpenWrt version.
+```sh
+cd build_dir/target-*/linux-*/linux-*
+git apply --include='arch/mips/include/asm/octeon/octeon-ethernet-offload.h' \
+	.../er4-openwrt-offload/patches/octeon-6.12/*.patch
+cd -
+cp -r .../er4-openwrt-offload/package/kernel/octeon-offload .../er4-openwrt-offload/package/kernel/octeon-crypto-aes package/
+./scripts/feeds update base && ./scripts/feeds install -p base -a
+echo CONFIG_PACKAGE_kmod-octeon-offload=m >> .config
+make defconfig && make package/octeon-offload/compile
+```
 
 ## PPPoE
 
