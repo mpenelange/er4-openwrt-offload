@@ -376,7 +376,8 @@ static void oo_pip_restore(void)
 /*
  * A PPPoE session header at @p, @end the end of the frame: check it and
  * return where the IP packet starts, or NULL. Sets the session in @key and
- * the packet's ethertype in @proto, and in *@max how long it can be.
+ * the packet's ethertype in @proto (0 for pppd's LCP, IPCP and so on: not
+ * malformed, just not ours), and in *@max how long it can be.
  */
 static u8 *oo_pppoe_pull(u8 *p, const u8 *end, struct oo_key *key,
 			 __be16 *proto, unsigned int *max)
@@ -399,7 +400,8 @@ static u8 *oo_pppoe_pull(u8 *p, const u8 *end, struct oo_key *key,
 		*proto = htons(ETH_P_IPV6);
 		break;
 	default:
-		return NULL;		/* LCP, IPCP and so on: pppd's */
+		*proto = 0;		/* LCP, IPCP and so on: pppd's */
+		return NULL;
 	}
 	key->pppoe = OO_PPPOE | get_unaligned_be16(p + 2);
 	*max = len - 2;
@@ -551,6 +553,8 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 		if (proto != htons(ETH_P_PPP_SES))
 			return CVM_OCT_RX_PASS;
 		l3 = oo_pppoe_pull(l3, end, &key, &proto, &max);
+		if (!l3 && !proto)
+			return CVM_OCT_RX_PASS;
 		if (!l3 || !oo_ip_ok(l3, proto == htons(ETH_P_IP) ? 4 : 6, max)) {
 			st->malformed++;
 			return CVM_OCT_RX_PASS;
