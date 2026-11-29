@@ -42,6 +42,8 @@ endef
 define KernelPackage/octeon-offload/install
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./files/octeon-offload.defaults $(1)/etc/uci-defaults/90-octeon-offload
+	$(INSTALL_DIR) $(1)/etc/init.d
+	$(INSTALL_BIN) ./files/octeon-offload.init $(1)/etc/init.d/octeon-offload
 endef
 
 $(eval $(call KernelPackage,octeon-offload))

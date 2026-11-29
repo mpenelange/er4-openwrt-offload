@@ -1,0 +1,22 @@
+#!/bin/sh /etc/rc.common
+# With octeon_ethernet.receive_group_order=2 on the kernel command line (this repo's
+# images add it), octeon-ethernet receives on 4 POW groups, each with its own IRQ
+# ("Ethernet" in /proc/interrupts) and NAPI. PIP puts all packets of a flow in the
+# same group (by their 5-tuple tag), so pin each group's IRQ to its own core:
+# left on all cores, the Octeon CIU moves an IRQ to the next core every time it
+# is re-enabled, and each group's flows bounce between caches.
+# With one group (a stock command line) this leaves the IRQ alone.
+
+START=11
+
+start() {
+	local irqs n cpu=0 ncpu
+	irqs=$(awk -F: '/Ethernet$/ { gsub(/ /, "", $1); print $1 }' /proc/interrupts)
+	n=$(echo $irqs | wc -w)
+	[ "$n" -gt 1 ] || return 0
+	ncpu=$(grep -c ^processor /proc/cpuinfo)
+	for irq in $irqs; do
+		printf '%x' $((1 << cpu)) > /proc/irq/$irq/smp_affinity
+		cpu=$(((cpu + 1) % ncpu))
+	done
+}
