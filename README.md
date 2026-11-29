@@ -18,7 +18,6 @@ git clone --branch v25.12.6 https://github.com/openwrt/openwrt.git
 cd openwrt
 cp ../er4-openwrt-offload/patches/octeon-6.12/*.patch target/linux/octeon/patches-6.12/
 cp -r ../er4-openwrt-offload/package/kernel/octeon-offload ../er4-openwrt-offload/package/kernel/octeon-crypto-aes package/kernel/
-sed -i '/^  DEVICE_DTS := cn7130_ubnt_edgerouter-4$/a\  CMDLINE += octeon_ethernet.receive_group_order=2' target/linux/octeon/image/Makefile
 ./scripts/feeds update -a && ./scripts/feeds install -a
 curl -fLo .config https://downloads.openwrt.org/releases/25.12.6/targets/octeon/generic/config.buildinfo
 echo CONFIG_PACKAGE_kmod-octeon-offload=y >> .config
@@ -60,28 +59,30 @@ balance-xor and 802.3ad bonds whose slaves are all Octeon ports. Other modes and
 refused (`refused_bond`). Flows through a bond are dropped from the offload when a slave joins or
 leaves, on 802.3ad state changes and failover, and when a bond option changes.
 
-## Multi-core receive
+## Using the other cores
 
-Stock octeon-ethernet receives on one POW group, so one core handles every packet. These images
-add `octeon_ethernet.receive_group_order=2` to the kernel command line, which gives 4 groups, each
-with its own IRQ and NAPI. PIP puts each packet in a group by its 5-tuple tag, so a flow always
-stays on one core and in order. `/etc/init.d/octeon-offload` (from the kmod) pins each group's IRQ
-to its own core. `grep Ethernet /proc/interrupts` shows four lines, each counting on its own CPU.
+Offloaded flows don't need them: the offload forwards a gigabit at about a fifth of one core. What
+isn't offloaded (new connections, VPNs, traffic to the router) goes through the kernel, and RPS
+spreads that over the cores. OpenWrt's packet steering sets RPS, but its default (`1`, one CPU per
+device) puts all four ports on CPU0, as they share one platform device; the kmod's first-boot
+defaults set `network.globals.packet_steering=2` (every CPU) unless it's off (`0`).
 
-The driver is built in, so the parameter can only go on the command line (it is read-only at
-runtime). It goes in the image's command line (`CMDLINE` in target/linux/octeon/image/Makefile,
-appended to the one U-Boot passes), not in `CONFIG_CMDLINE`, so the kernel config and the vermagic
-stay the same. On a stock image you can add it to U-Boot's `bootcmd` instead.
+### Multi-core receive (experimental)
 
-PIP doesn't look inside PPPoE, so with one PPPoE session all its packets get the same tag and
-land on one core. `options octeon-offload pppoe_rx_spread=1` (in `/etc/modules.d/`; it only takes
-effect when the module loads) makes each port that forwards PPPoE tag non-IP packets by the
-session ID and the inner IPv4 addresses and ports (or 12 bytes of the IPv6 source address), so
-PPPoE flows spread over the cores too. It is off by default until it has been measured on
-hardware; the module puts the PIP settings back when it unloads.
+octeon-ethernet can also receive on several POW groups, one IRQ and NAPI each:
+`octeon_ethernet.receive_group_order=2` on the kernel command line gives 4 (it is built in, so the
+parameter can't be set at runtime; add it to U-Boot's `bootcmd`). `/etc/init.d/octeon-offload`
+then pins each group's IRQ to its own core. The images here don't set it. On the router, with two
+of its ports cabled together and both ends of the traffic on the router itself, a port's PKO queue
+stopped sending under heavy forwarding (only a reboot recovered it): with 4 groups even without the
+kmod, and once with one group and the kmod, but never with the official kernel. It is not
+understood yet.
 
-The offload is safe on several cores at once: the counters are per CPU, and
-`cvm_oct_offload_xmit()` sends under the same per-queue lock as `cvm_oct_xmit()`.
+PIP doesn't look inside PPPoE, so with several groups all of one session's packets land on one
+core. `options octeon-offload pppoe_rx_spread=1` (in `/etc/modules.d/`; it only takes effect when
+the module loads) makes each port that forwards PPPoE tag non-IP packets by the session ID and the
+inner IPv4 addresses and ports (or 12 bytes of the IPv6 source address). It is off by default; the
+module puts the PIP settings back when it unloads.
 
 ## IPsec crypto
 

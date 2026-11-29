@@ -129,12 +129,6 @@ jobs:
           [ -d "../src/patches/octeon-$kv" ] || { echo "::error::no patch for kernel $kv: patches/octeon-$kv/ is missing (port patch 703 first)"; exit 1; }
           cp ../src/patches/octeon-$kv/*.patch "target/linux/octeon/patches-$kv/"
           cp -r ../src/package/kernel/octeon-offload ../src/package/kernel/octeon-crypto-aes package/kernel/
-          # Receive on 4 POW groups, one NAPI per core (octeon-ethernet is built in, so this
-          # goes on the command line). The image's command line, appended to U-Boot's, isn't
-          # kernel config, so the vermagic stays the same.
-          sed -i '/^  DEVICE_DTS := cn7130_ubnt_edgerouter-4$/a\  CMDLINE += octeon_ethernet.receive_group_order=2' \
-            target/linux/octeon/image/Makefile
-          grep -q 'receive_group_order=2' target/linux/octeon/image/Makefile
           ./scripts/feeds update -a
           ./scripts/feeds install -a
           curl -fsSL "$DL/config.buildinfo" -o .config

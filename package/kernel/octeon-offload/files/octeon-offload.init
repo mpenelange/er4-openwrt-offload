@@ -1,6 +1,6 @@
 #!/bin/sh /etc/rc.common
-# With octeon_ethernet.receive_group_order=2 on the kernel command line (this repo's
-# images add it), octeon-ethernet receives on 4 POW groups, each with its own IRQ
+# With octeon_ethernet.receive_group_order=2 on the kernel command line (not set by
+# this repo's images; see README), octeon-ethernet receives on 4 POW groups, each with its own IRQ
 # and NAPI. PIP puts all packets of a flow in the same group (by their 5-tuple tag).
 # Those IRQs all go to CPU0 by default, so pin each group's IRQ to its own core.
 #
