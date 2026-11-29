@@ -885,7 +885,8 @@ static int oo_rule_iif(struct flow_rule *rule)
 static enum oo_refusal oo_parse_tuple(const struct flow_offload_tuple *t,
 				      struct oo_flow *flow)
 {
-	int i;
+	u32 matched = flow->key.vlan;	/* from the rule, if it shows one */
+	int i, tags = 0;
 
 	/* Check it's what the rule was built from */
 	if (t->l3proto != (flow->key.l3 == 4 ? AF_INET : AF_INET6) ||
@@ -897,11 +898,23 @@ static enum oo_refusal oo_parse_tuple(const struct flow_offload_tuple *t,
 		return OO_R_COOKIE;
 
 	for (i = 0; i < t->encap_num; i++) {
+		/* A bridge's VLAN filtering tag: no frame tag to pop */
+		if (t->in_vlan_ingress & BIT(i))
+			return OO_R_VLAN;
 		switch (t->encap[i].proto) {
 		case htons(ETH_P_8021Q):
-			/* The rule matches on it; nothing inside PPPoE */
+			/* Nothing inside PPPoE */
 			if (flow->key.pppoe)
 				return OO_R_PPPOE;
+			/*
+			 * The tag the frame comes in with. nf_flow_rule_match()
+			 * fills in the rule's VLAN key but never sets its bit in
+			 * used_keys, so the rule doesn't show it; the tuple does.
+			 */
+			if (tags++ || (matched &&
+				       matched != (OO_TAGGED | t->encap[i].id)))
+				return OO_R_VLAN;	/* two tags */
+			flow->key.vlan = OO_TAGGED | t->encap[i].id;
 			break;
 		case htons(ETH_P_PPP_SES):
 			if (flow->key.pppoe)
