@@ -113,17 +113,28 @@ jobs:
             case "$dep" in *"$want"*) ;; *) echo "::error::$(basename "$a") isn't built for kernel $want"; exit 1 ;; esac
           done
 
-      # apk-tools and the release's apks, for the publish job
-      - name: Collect
+      # The release's new apks, and this OpenWrt release's feed: every published version for its
+      # kernel plus this build's apks where that version isn't published yet (the publish job
+      # publishes them). Indexed here, where the SDK's apk-tools are (they need the SDK).
+      - name: Feed index
+        if: github.ref == 'refs/heads/main'
         env:
-          REL: ${{ matrix.rel }}
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ secrets.FEED_SIGN_KEY }}
+        working-directory: src
         run: |
-          mkdir -p art/tools
-          cp kernel.txt art/
-          cp out/*.apk art/
-          cp -a sdk/staging_dir/host/bin/apk art/tools/
-          # apk's shared libraries from the SDK's host staging, if it isn't static
-          { ldd sdk/staging_dir/host/bin/apk || true; } | awk '/staging_dir/ { print $3 }' | xargs -r cp -t art/tools/
+          kver=$(sed 's/~.*//' ../kernel.txt)
+          mkdir -p ../art/feed
+          cp ../kernel.txt ../out/*.apk ../art/
+          for t in $(gh release list --limit 200 --json tagName -q '.[].tagName' | grep '^octeon-offload-r'); do
+            gh release download "$t" -p "kmod-octeon-*-$kver-r*.apk" -D ../art/feed --skip-existing 2>/dev/null || true
+          done
+          for f in ../out/*.apk; do [ -e "../art/feed/${f##*/}" ] || cp "$f" ../art/feed/; done
+          umask 077; printf '%s\n' "$KEY" > ../feed.key; umask 022
+          (cd ../art/feed && ../../sdk/staging_dir/host/bin/apk mkndx --allow-untrusted \
+            --sign ../../feed.key --output packages.adb *.apk)
+          rm -f ../feed.key
+          ls -la ../art/feed
       - uses: actions/upload-artifact@v4
         with:
           name: kmods-${{ matrix.rel }}
@@ -151,6 +162,7 @@ jobs:
           tag=octeon-offload-r$N
           mkdir new
           for d in art/kmods-*; do cp "$d"/*.apk new/; done
+          ls new
           if gh release view "$tag" >/dev/null 2>&1; then
             # Published files never change: only add what the release lacks (a new OpenWrt release)
             have=$(gh release view "$tag" --json assets -q '.assets[].name')
@@ -175,31 +187,10 @@ jobs:
               --title "kmod-octeon-offload r$N" --notes "$notes"
           fi
 
-      - name: Feed
-        env:
-          GH_TOKEN: ${{ github.token }}
-          KEY: ${{ secrets.FEED_SIGN_KEY }}
+      - name: Site
         run: |
-          # Every published version of every kmod, from the octeon-offload-r* releases
-          mkdir all site
-          for t in $(gh release list --limit 200 --json tagName -q '.[].tagName' | grep '^octeon-offload-r'); do
-            gh release download "$t" -p '*.apk' -D all --skip-existing
-          done
-          umask 077; printf '%s\n' "$KEY" > feed.key; umask 022
-          for d in art/kmods-*; do
-            rel=${d#art/kmods-}
-            kernel=$(cat "$d/kernel.txt")
-            kver=${kernel%%~*}
-            # artifacts don't keep the executable bit
-            chmod +x "$d/tools/apk"
-            apk="env LD_LIBRARY_PATH=$PWD/$d/tools $PWD/$d/tools/apk"
-            mkdir "site/$rel"
-            # this OpenWrt release's kernel: its file names carry the kernel version
-            cp all/kmod-octeon-*-"$kver"-r*.apk "site/$rel/"
-            (cd "site/$rel" && $apk mkndx --allow-untrusted --sign "$OLDPWD/feed.key" --output packages.adb *.apk)
-            ls -la "site/$rel"
-          done
-          rm -f feed.key
+          mkdir site
+          for d in art/kmods-*; do cp -r "$d/feed" "site/${d#art/kmods-}"; done
           cp keys/er4-offload.pem site/
           base="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}"
           {
@@ -211,6 +202,7 @@ jobs:
           for d in site/*/; do
             (cd "$d" && { echo '<!doctype html><meta charset="utf-8"><ul>'; for f in *; do echo "<li><a href=\"$f\">$f</a></li>"; done; echo '</ul>'; } > index.html)
           done
+          find site -type f | sort
 
       - uses: actions/upload-pages-artifact@v3
         with:
