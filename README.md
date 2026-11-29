@@ -17,11 +17,12 @@ PPTP, tunnels ending on the router and so on stay in the software path.
 git clone --branch v25.12.6 https://github.com/openwrt/openwrt.git
 cd openwrt
 cp ../er4-openwrt-offload/patches/octeon-6.12/*.patch target/linux/octeon/patches-6.12/
-cp -r ../er4-openwrt-offload/package/kernel/octeon-offload package/kernel/
+cp -r ../er4-openwrt-offload/package/kernel/octeon-offload ../er4-openwrt-offload/package/kernel/octeon-crypto-aes package/kernel/
 sed -i '/^  DEVICE_DTS := cn7130_ubnt_edgerouter-4$/a\  CMDLINE += octeon_ethernet.receive_group_order=2' target/linux/octeon/image/Makefile
 ./scripts/feeds update -a && ./scripts/feeds install -a
 curl -fLo .config https://downloads.openwrt.org/releases/25.12.6/targets/octeon/generic/config.buildinfo
 echo CONFIG_PACKAGE_kmod-octeon-offload=y >> .config
+echo CONFIG_PACKAGE_kmod-octeon-crypto-aes=m >> .config
 make defconfig && make -j$(nproc) IGNORE_ERRORS=m
 ```
 
@@ -81,5 +82,18 @@ hardware; the module puts the PIP settings back when it unloads.
 
 The offload is safe on several cores at once: the counters are per CPU, and
 `cvm_oct_offload_xmit()` sends under the same per-queue lock as `cvm_oct_xmit()`.
+
+## IPsec crypto
+
+`kmod-octeon-crypto-aes` (a separate apk, not in the image) registers `aes`, `cbc(aes)`, `ctr(aes)`
+and `gcm(aes)` on the cores' COP2 AES and GF(2^128) units, at a priority above the generic code.
+xfrm and strongSwan pick them up without any configuration: `rfc4106(gcm(aes))` comes from the
+kernel's template, and AES-CBC with HMAC from `authenc` over it and octeon-sha1/sha256.
+WireGuard gains nothing, since there is no ChaCha20/Poly1305 hardware. ESP device offload
+(`CONFIG_XFRM_OFFLOAD`) is left out on purpose: it would change the vermagic. The official kernel
+skips the crypto self-tests (`CRYPTO_MANAGER_DISABLE_TESTS=y`), so
+`kmod-octeon-crypto-aes-test` provides `octeon-crypto-aes-test`, which runs known-answer vectors
+and comparisons with the generic drivers, plus an ESP loopback. Details are in
+`package/kernel/octeon-crypto-aes/files/README`.
 
 GPL-2.0.

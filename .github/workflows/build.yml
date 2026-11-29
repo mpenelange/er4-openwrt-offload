@@ -1,4 +1,5 @@
-# Builds the EdgeRouter 4 image: OpenWrt's own config plus patch 703 and kmod-octeon-offload.
+# Builds the EdgeRouter 4 image: OpenWrt's own config plus patch 703 and kmod-octeon-offload, and
+# the kmod-octeon-crypto-aes apks.
 #
 # main is where development happens. A push there builds the newest OpenWrt release of
 # SERIES and keeps the images with the run (a test build, never published). The patch comes
@@ -127,7 +128,7 @@ jobs:
           echo "OpenWrt $REF builds octeon with kernel $kv"
           [ -d "../src/patches/octeon-$kv" ] || { echo "::error::no patch for kernel $kv: patches/octeon-$kv/ is missing (port patch 703 first)"; exit 1; }
           cp ../src/patches/octeon-$kv/*.patch "target/linux/octeon/patches-$kv/"
-          cp -r ../src/package/kernel/octeon-offload package/kernel/
+          cp -r ../src/package/kernel/octeon-offload ../src/package/kernel/octeon-crypto-aes package/kernel/
           # Receive on 4 POW groups, one NAPI per core (octeon-ethernet is built in, so this
           # goes on the command line). The image's command line, appended to U-Boot's, isn't
           # kernel config, so the vermagic stays the same.
@@ -141,10 +142,13 @@ jobs:
           # touch the kernel config is turned off: the SDK, ImageBuilder, toolchain tarball and
           # all userspace packages (hours of building nobody here uses).
           sed -i -e '/^CONFIG_SDK=/d' -e '/^CONFIG_IB=/d' -e '/^CONFIG_MAKE_TOOLCHAIN=/d' -e '/^CONFIG_ALL_NONSHARED=/d' .config
-          printf '%s\n' 'CONFIG_PACKAGE_kmod-octeon-offload=y' '# CONFIG_SDK is not set' '# CONFIG_IB is not set' \
+          # The crypto kmods are built (published apks), not put in the image
+          printf '%s\n' 'CONFIG_PACKAGE_kmod-octeon-offload=y' 'CONFIG_PACKAGE_kmod-octeon-crypto-aes=m' \
+            'CONFIG_PACKAGE_kmod-octeon-crypto-aes-test=m' '# CONFIG_SDK is not set' '# CONFIG_IB is not set' \
             '# CONFIG_MAKE_TOOLCHAIN is not set' '# CONFIG_ALL_NONSHARED is not set' >> .config
           make defconfig
           grep -q '^CONFIG_PACKAGE_kmod-octeon-offload=y' .config
+          grep -q '^CONFIG_PACKAGE_kmod-octeon-crypto-aes=m' .config
 
       - name: Build
         working-directory: openwrt
@@ -195,7 +199,7 @@ jobs:
           bin=openwrt/bin/targets/$TARGET
           mkdir out
           cp "$bin"/*ubnt_edgerouter-4-squashfs-sysupgrade.tar "$bin"/*ubnt_edgerouter-4-initramfs-kernel.bin "$bin"/*.manifest out/
-          cp "$bin"/packages/kmod-octeon-offload-*.apk out/
+          cp "$bin"/packages/kmod-octeon-offload-*.apk "$bin"/packages/kmod-octeon-crypto-aes-*.apk out/
           (cd out && sha256sum * > sha256sums)
 
       # kept with the run too, so a failed publish doesn't lose the build

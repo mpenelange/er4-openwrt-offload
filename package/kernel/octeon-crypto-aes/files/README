@@ -1,0 +1,103 @@
+kmod-octeon-crypto-aes
+======================
+
+AES on the OCTEON cores' COP2 crypto unit (EdgeRouter 4: CN7130, OCTEON III),
+for IPsec on the stock OpenWrt kernel.
+
+What is accelerated
+-------------------
+
+octeon-crypto-aes.ko registers, at priority 300 (the kernel's octeon-md5/sha
+drivers use the same; the generic C code is 100):
+
+  aes                 aes-octeon          single block (cbcmac, cmac, xcbc,
+                                          ecb templates sit on top of it)
+  cbc(aes)            cbc-aes-octeon      skcipher
+  ctr(aes)            ctr-aes-octeon      skcipher
+  gcm(aes)            gcm-aes-octeon      AEAD: AES and GHASH (GFM unit)
+                                          interleaved in one pass
+
+and xfrm builds its ESP algorithms out of those with the kernel's templates,
+with no configuration:
+
+  ESP AES-GCM         seqiv(rfc4106(gcm-aes-octeon))
+                      rfc4106 is the template in crypto/gcm.c over our
+                      gcm(aes): it only rearranges the nonce and AAD, so a
+                      native rfc4106 would gain next to nothing.
+  ESP AES-CBC+SHA     echainiv(authenc(hmac(sha1-octeon),cbc-aes-octeon))
+                      (or sha256-octeon): the authenc template over our
+                      cbc(aes) and the kernel's own octeon-sha1/sha256, which
+                      OpenWrt ships inside kmod-crypto-sha1/sha256 on octeon.
+
+A fused authenc(hmac(sha*),cbc(aes)) is not implemented. It would save the
+second pass over the data and let the AES and hash units overlap, as FreeBSD's
+cryptocteon does, but it means HMAC state handling plus the authencesn (ESN)
+variant, every one of them hard to verify without hardware; and AES-GCM,
+which this does accelerate in a single pass, is the better ESP choice anyway.
+Revisit if CBC+SHA throughput matters on real tunnels.
+
+GCM needs the GFM unit and is only registered on OCTEON II/III (the
+kernel's octeon_has_crypto() fuse check gates everything; without crypto the
+module refuses to load with -ENODEV and the generic code stays in use).
+
+Not accelerated
+---------------
+
+- WireGuard: ChaCha20 and Poly1305 have no OCTEON hardware, so WireGuard
+  stays on the kernel's software implementations and gains nothing here.
+- ESP device offload (CONFIG_XFRM_OFFLOAD, the Cavium SDK's IPsec offload
+  in the ethernet driver) is deliberately out of scope: it needs that kernel
+  option, which changes the vermagic, and then the official kmods no longer
+  install. Everything here builds against the official kernel config.
+- 3DES/DES: the unit has it, but it isn't worth carrying.
+
+Testing
+-------
+
+The kernel's crypto self-tests don't run: OpenWrt's generic config-6.12 sets
+CONFIG_CRYPTO_MANAGER_DISABLE_TESTS=y (and so no CRYPTO_MANAGER_EXTRA_TESTS),
+so a driver is marked "selftest: passed" in /proc/crypto without being tested.
+QEMU doesn't emulate COP2 either. Hence:
+
+1. Off target, test/cop2-emu.c runs the block code (src/octeon-aes-core.h)
+   against a software model of the AES and GFM units, chunked and with the
+   unit state scrambled between chunks the way the glue drives it, and
+   compares with OpenSSL. It also checks the known-answer vectors. In the
+   build container:
+
+     cc -O2 -Wall -Wextra -o /tmp/cop2-emu test/cop2-emu.c -lcrypto && /tmp/cop2-emu
+
+   This proves the driver logic against the model, not the model against the
+   silicon.
+
+2. On the router, install kmod-octeon-crypto-aes-test and run
+
+     octeon-crypto-aes-test          # or: octeon-crypto-aes-test bench
+
+   It lists the octeon drivers in /proc/crypto, loads octeon-crypto-aes-test.ko
+   (known-answer vectors from FIPS-197, SP 800-38A and the GCM spec through
+   the crypto API by name, in place and on split, misaligned scatterlists;
+   500 random cases per mode against aes-generic under the cbc/ctr/gcm_base/
+   rfc4106 templates; with "bench", MB/s against the generic code), shows
+   its dmesg lines, and with ip-full and kmod-ipsec installed pings 127.0.0.1
+   through a transport-mode ESP SA with rfc4106(gcm(aes)) and with
+   cbc(aes)+hmac(sha1), then shows which drivers the SAs instantiated. It
+   only adds and removes its own SAs (SPI 0x0c7e0001/2), so a running
+   strongSwan is left alone.
+
+   cryptsetup benchmark also works if cryptsetup and kmod-crypto-user are
+   installed (it goes through AF_ALG, so it sees the same drivers).
+
+   After that, a real tunnel: with strongSwan, esp=aes128gcm16-modp2048 (or
+   aes256gcm16) uses gcm-aes-octeon; check /proc/crypto for
+   "seqiv(rfc4106(gcm-aes-octeon))" and compare iperf3 throughput with the
+   module unloaded (rmmod octeon-crypto-aes before the SA is set up).
+
+Sources for the COP2 register map
+---------------------------------
+
+The AES/GFM dmtc2/dmfc2 selectors are from the OCTEON SDK's cvmx-asm.h as
+mirrored in FreeBSD (sys/contrib/octeon-sdk/cvmx-asm.h), cross-checked with
+the registers the kernel saves in arch/mips/kernel/octeon_switch.S; how the
+units behave follows FreeBSD's cryptocteon (AES-CBC) and wolfSSL's
+cavium_octeon_sync.c (AES-GCM on GFM). See src/octeon-aes-cop2.h.
