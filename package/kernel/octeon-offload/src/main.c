@@ -12,8 +12,13 @@
  *
  * Offloaded: IPv4 and IPv6 TCP/UDP flows between Octeon ports, with IPv4 NAT,
  * untagged or with one 802.1Q tag on either side (VLAN subinterfaces, VLAN
- * filtering bridges). Refused, so they stay in the software flowtable: PPPoE,
- * stacked VLANs, tunnels, IPv6 NAT, flows out of other devices.
+ * filtering bridges), and over PPPoE (in one tag or none) on either side.
+ * Refused, so they stay in the software flowtable: stacked VLANs, tunnels,
+ * IPv6 NAT, flows out of other devices.
+ *
+ * Safe on several cores at once (octeon_ethernet.receive_group_order): the
+ * counters are per CPU or atomic, flows are looked up under RCU, and the
+ * driver sends under the same per-queue lock as its own xmit.
  *
  * The driver hook comes from OpenWrt's octeon patch 703; a stock kernel without
  * it has the same vermagic, so this package installs there too. The hook is
@@ -26,6 +31,8 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/etherdevice.h>
+#include <linux/if_arp.h>
+#include <linux/if_pppox.h>
 #include <linux/if_vlan.h>
 #include <linux/ip.h>
 #include <linux/ipv6.h>
@@ -36,19 +43,27 @@
 #include <linux/rhashtable.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/ppp_defs.h>
 #include <linux/tcp.h>
+#include <linux/udp.h>
 #include <linux/unaligned.h>
+#include <net/checksum.h>
 #include <net/flow_offload.h>
 #include <net/ip.h>
 #include <net/netfilter/nf_flow_table.h>
 #include <net/pkt_cls.h>
 #include <asm/octeon/octeon.h>
+#include <asm/octeon/cvmx-pip-defs.h>
 #include <asm/octeon/cvmx-wqe.h>
 #include <asm/octeon/octeon-ethernet-offload.h>
 
 static unsigned int max_flows = 16384;
 module_param(max_flows, uint, 0644);
 MODULE_PARM_DESC(max_flows, "Most flows (one per direction) offloaded at once");
+
+static bool pppoe_rx_spread;
+module_param(pppoe_rx_spread, bool, 0444);
+MODULE_PARM_DESC(pppoe_rx_spread, "Spread PPPoE input over the receive groups (cores) by its inner addresses and ports");
 
 /* The driver's offload hook (patch 703), looked up at load time */
 static struct {
@@ -92,6 +107,7 @@ struct oo_pcpu_stats {
 	u64 misses;		/* candidates with no flow */
 	u64 bypassed;		/* flow found, but sent to the stack (MTU) */
 	u64 tx_errors;		/* forwarded here, but PKO refused them */
+	u64 malformed;		/* PPPoE whose headers don't check out */
 };
 static DEFINE_PER_CPU(struct oo_pcpu_stats, oo_pcpu);
 
@@ -121,9 +137,11 @@ enum oo_refusal {
 	OO_R_NAT,		/* IPv4 NAT rewrite we can't read */
 	OO_R_IPV6_NAT,
 	OO_R_OUT_DEV,		/* leaves through something other than an Octeon port */
-	OO_R_ACTION,		/* other actions: PPPoE, tunnels */
+	OO_R_ACTION,		/* other actions: tunnels */
 	OO_R_INCOMPLETE,	/* no way out, or not both MAC addresses */
 	OO_R_DUP_KEY,		/* another flow already has the same match */
+	OO_R_PPPOE,		/* PPPoE we don't handle: two sessions, tag inside */
+	OO_R_COOKIE,		/* the cookie isn't the tuple the rule was built from */
 	OO_R_MAX
 };
 
@@ -141,6 +159,8 @@ static const char * const oo_refusal_names[OO_R_MAX] = {
 	[OO_R_ACTION] = "action",
 	[OO_R_INCOMPLETE] = "incomplete",
 	[OO_R_DUP_KEY] = "dup_key",
+	[OO_R_PPPOE] = "pppoe",
+	[OO_R_COOKIE] = "cookie",
 };
 
 static atomic64_t oo_refused_by[OO_R_MAX];
@@ -160,9 +180,12 @@ struct oo_key {
 	u8 l3;			/* 4 or 6 */
 	u8 proto;		/* IPPROTO_TCP or IPPROTO_UDP */
 	u16 vlan;		/* OO_TAGGED | VLAN ID, or 0 if untagged */
+	u32 pppoe;		/* OO_PPPOE | session ID, or 0 if not PPPoE */
 };
 
 #define OO_TAGGED	0x8000
+#define OO_PPPOE	0x10000
+#define OO_PPPOE_SID(v)	((v) & 0xffff)
 
 /* One direction of an nf_flowtable flow */
 struct oo_flow {
@@ -181,6 +204,8 @@ struct oo_flow {
 	bool nat;
 	u16 out_vlan;			/* OO_TAGGED | VLAN ID, or 0 */
 	u16 out_tci;			/* the tag it leaves with */
+	u32 out_pppoe;			/* OO_PPPOE | session ID, or 0 */
+	u16 mtu;			/* of the route out (ppp0's for PPPoE), or 0 */
 	struct net_device *out;
 	netdevice_tracker out_tracker;
 
@@ -212,8 +237,197 @@ static struct rhashtable oo_flows;	/* receive path, under RCU */
 static struct rhashtable oo_cookies;	/* control path, under oo_lock */
 static DEFINE_MUTEX(oo_lock);		/* adding and removing flows */
 static atomic_t oo_nflows = ATOMIC_INIT(0);
+static atomic_t oo_npppoe = ATOMIC_INIT(0);	/* flows received over PPPoE */
+
+/* --- spreading PPPoE over the receive groups --- */
+
+/*
+ * With several receive groups (octeon_ethernet.receive_group_order), PIP picks
+ * a packet's group from its tag, and the driver's tuple tag hashes IP
+ * packets' addresses and ports. PIP doesn't parse IP inside PPPoE, so every
+ * PPPoE packet gets the same non-IP tag and lands on one core. With
+ * pppoe_rx_spread, a port that forwards PPPoE switches to tag mode
+ * IP_OR_MASK (IP packets: the tuple tag as before; others: a hash of the
+ * bytes a tag mask picks) with a mask that picks the session ID and, inside
+ * it, the IPv4 addresses and ports, or 12 bytes of the IPv6 source address.
+ * Every one of those bytes is the same for all packets of a flow, so a flow
+ * still stays on one core, in order. Mask 1 is for PPPoE straight on the
+ * port, mask 2 for PPPoE in one VLAN tag. The driver uses neither (its ports
+ * have tag_mode 0, which ignores the masks).
+ */
+#define OO_PIP_TAG_MODE_IP_OR_MASK	2
+#define OO_PIP_MASK_UNTAGGED		1
+#define OO_PIP_MASK_TAGGED		2
+#define OO_PIP_PORTS			64
+
+static DECLARE_BITMAP(oo_pip_ports, OO_PIP_PORTS);	/* port looked at */
+static u64 oo_pip_saved_tag[OO_PIP_PORTS], oo_pip_saved_cfg[OO_PIP_PORTS];
+static DECLARE_BITMAP(oo_pip_changed, OO_PIP_PORTS);	/* and changed */
+
+static void oo_pip_mask_set(unsigned int mask, unsigned int offset,
+			    unsigned int len)
+{
+	for (; len--; offset++) {
+		u64 reg = CVMX_PIP_TAG_INCX(mask * 16 + offset / 8);
+
+		cvmx_write_csr(reg, cvmx_read_csr(reg) | (0x80 >> (offset & 7)));
+	}
+}
+
+static void oo_pip_masks(bool set)
+{
+	unsigned int i, vlan;
+
+	for (i = OO_PIP_MASK_UNTAGGED * 16; i < (OO_PIP_MASK_TAGGED + 1) * 16; i++)
+		cvmx_write_csr(CVMX_PIP_TAG_INCX(i), 0);
+	if (!set)
+		return;
+	for (vlan = 0; vlan <= VLAN_HLEN; vlan += VLAN_HLEN) {
+		unsigned int mask = vlan ? OO_PIP_MASK_TAGGED : OO_PIP_MASK_UNTAGGED;
+		unsigned int ppp = ETH_HLEN + vlan;	/* PPPoE header */
+		unsigned int ip = ppp + PPPOE_SES_HLEN;
+
+		/* The session ID */
+		oo_pip_mask_set(mask, ppp + 2, 2);
+		/*
+		 * IPv4 addresses and ports; in IPv6, bytes 4-15 of the source
+		 * address. Not IPv4's checksum or IPv6's ports: in the other
+		 * protocol those bytes change from packet to packet.
+		 */
+		oo_pip_mask_set(mask, ip + offsetof(struct iphdr, saddr), 12);
+	}
+}
+
+/* In the receive path, the first time a port forwards a PPPoE flow */
+static void oo_pip_spread(struct cvmx_wqe *work, bool tagged)
+{
+	union cvmx_pip_prt_tagx tag;
+	union cvmx_pip_prt_cfgx cfg;
+	int port = cvmx_wqe_get_port(work);
+
+	if (port < 0 || port >= OO_PIP_PORTS || test_bit(port, oo_pip_ports) ||
+	    test_and_set_bit(port, oo_pip_ports))
+		return;
+	tag.u64 = cvmx_read_csr(CVMX_PIP_PRT_TAGX(port));
+	cfg.u64 = cvmx_read_csr(CVMX_PIP_PRT_CFGX(port));
+	/* One receive group (nothing to spread over), or set up otherwise */
+	if (!tag.s.grptag || tag.s.tag_mode || cfg.s.skip)
+		return;
+	oo_pip_saved_tag[port] = tag.u64;
+	oo_pip_saved_cfg[port] = cfg.u64;
+	set_bit(port, oo_pip_changed);
+	cfg.s.tag_inc = tagged ? OO_PIP_MASK_TAGGED : OO_PIP_MASK_UNTAGGED;
+	cvmx_write_csr(CVMX_PIP_PRT_CFGX(port), cfg.u64);
+	tag.s.tag_mode = OO_PIP_TAG_MODE_IP_OR_MASK;
+	cvmx_write_csr(CVMX_PIP_PRT_TAGX(port), tag.u64);
+	pr_info("spreading PPPoE input on PIP port %d over the receive groups\n",
+		port);
+}
+
+/* Module exit, after the receive path is gone */
+static void oo_pip_restore(void)
+{
+	int port;
+
+	for_each_set_bit(port, oo_pip_changed, OO_PIP_PORTS) {
+		cvmx_write_csr(CVMX_PIP_PRT_TAGX(port), oo_pip_saved_tag[port]);
+		cvmx_write_csr(CVMX_PIP_PRT_CFGX(port), oo_pip_saved_cfg[port]);
+	}
+	oo_pip_masks(false);
+}
 
 /* --- receive path --- */
+
+/*
+ * A PPPoE session header at @p, @end the end of the frame: check it and
+ * return where the IP packet starts, or NULL. Sets the session in @key and
+ * the packet's ethertype in @proto, and in *@max how long it can be.
+ */
+static u8 *oo_pppoe_pull(u8 *p, const u8 *end, struct oo_key *key,
+			 __be16 *proto, unsigned int *max)
+{
+	unsigned int len;
+
+	if (end - p < PPPOE_SES_HLEN + sizeof(struct iphdr))
+		return NULL;
+	/* Version 1, type 1, code 0 (session data) */
+	if (p[0] != 0x11 || p[1] != 0)
+		return NULL;
+	len = get_unaligned_be16(p + 4);	/* PPP protocol and payload */
+	if (len < 2 || len > end - p - 6)
+		return NULL;
+	switch (get_unaligned_be16(p + 6)) {
+	case PPP_IP:
+		*proto = htons(ETH_P_IP);
+		break;
+	case PPP_IPV6:
+		*proto = htons(ETH_P_IPV6);
+		break;
+	default:
+		return NULL;		/* LCP, IPCP and so on: pppd's */
+	}
+	key->pppoe = OO_PPPOE | get_unaligned_be16(p + 2);
+	*max = len - 2;
+	return p + PPPOE_SES_HLEN;
+}
+
+/*
+ * PIP checked the IP and L4 headers of a packet it parsed as IP. One inside
+ * PPPoE it didn't: check what forwarding relies on. The L4 checksum needs no
+ * checking, because a NAT'd one is updated in place, not recomputed (see
+ * oo_nat_l4_csum()).
+ */
+static bool oo_ip_ok(const u8 *l3, u8 l3proto, unsigned int max)
+{
+	unsigned int len, l4min;
+	u8 proto;
+
+	if (l3proto == 4) {
+		const struct iphdr *iph = (const struct iphdr *)l3;
+
+		if (iph->version != 4 || iph->ihl != 5 ||
+		    ip_fast_csum(iph, iph->ihl))
+			return false;
+		len = ntohs(iph->tot_len);
+		l4min = sizeof(*iph);
+		proto = iph->protocol;
+	} else {
+		const struct ipv6hdr *ip6h = (const struct ipv6hdr *)l3;
+
+		if (max < sizeof(*ip6h) || ip6h->version != 6)
+			return false;
+		len = ntohs(ip6h->payload_len) + sizeof(*ip6h);
+		l4min = sizeof(*ip6h);
+		proto = ip6h->nexthdr;
+	}
+	if (proto == IPPROTO_TCP)
+		l4min += sizeof(struct tcphdr);
+	else if (proto == IPPROTO_UDP)
+		l4min += sizeof(struct udphdr);
+	return len >= l4min && len <= max;
+}
+
+/* IPv4 NAT, for a packet whose L4 checksum PIP didn't check */
+static void oo_nat_l4_csum(const struct oo_flow *flow, u8 *l4,
+			   __be32 saddr, __be32 daddr,
+			   __be16 sport, __be16 dport)
+{
+	__sum16 *sum;
+
+	if (flow->key.proto == IPPROTO_TCP) {
+		sum = &((struct tcphdr *)l4)->check;
+	} else {
+		sum = &((struct udphdr *)l4)->check;
+		if (!*sum)	/* none */
+			return;
+	}
+	csum_replace4(sum, saddr, flow->src);
+	csum_replace4(sum, daddr, flow->dst);
+	csum_replace2(sum, sport, flow->sport);
+	csum_replace2(sum, dport, flow->dport);
+	if (flow->key.proto == IPPROTO_UDP && !*sum)
+		*sum = CSUM_MANGLED_0;
+}
 
 static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 				    struct cvmx_wqe *work, struct sk_buff *skb)
@@ -221,9 +435,11 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 	struct oo_pcpu_stats *st = this_cpu_ptr(&oo_pcpu);
 	struct oo_key key = {};
 	struct oo_flow *flow;
-	unsigned int len, l3_offset = 0;
+	unsigned int len, mtu, max = ~0U, l3_offset = 0, encap;
 	__be16 *ports, proto = skb->protocol;
-	u8 *l3 = skb->data, *l4, *mac, *new_mac;
+	u8 *l3 = skb->data, *l4, *mac, *new_mac, *p;
+	const u8 *end = skb_tail_pointer(skb);
+	bool pppoe_in = false;
 	u64 addr;
 	int err;
 
@@ -235,12 +451,18 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 	 * PIP has parsed the packet: only unfragmented TCP/UDP with good
 	 * checksums and at most one VLAN tag, in one buffer (the skb is that
 	 * buffer, so rewriting it rewrites what PKO sends), addressed to us.
+	 * PPPoE isn't IP to PIP: oo_ip_ok() checks it instead.
 	 */
-	if (work->word2.s.bufs != 1 || work->word2.s.not_IP ||
-	    work->word2.s.IP_exc || work->word2.s.L4_error ||
-	    work->word2.s.is_frag || !work->word2.s.tcp_or_udp ||
-	    work->word2.s.vlan_stacked || skb->pkt_type != PACKET_HOST)
+	if (work->word2.s.bufs != 1 || work->word2.s.vlan_stacked ||
+	    skb->pkt_type != PACKET_HOST)
 		return CVM_OCT_RX_PASS;
+	if (work->word2.snoip.not_IP) {
+		if (!atomic_read(&oo_npppoe))
+			return CVM_OCT_RX_PASS;
+	} else if (work->word2.s.IP_exc || work->word2.s.L4_error ||
+		   work->word2.s.is_frag || !work->word2.s.tcp_or_udp) {
+		return CVM_OCT_RX_PASS;
+	}
 
 	key.iif = dev->ifindex;
 	if (work->word2.s.vlan_valid) {
@@ -251,6 +473,17 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 		proto = get_unaligned((__be16 *)(l3 + 2));
 		l3 += VLAN_HLEN;
 	}
+	if (work->word2.snoip.not_IP) {
+		if (proto != htons(ETH_P_PPP_SES))
+			return CVM_OCT_RX_PASS;
+		l3 = oo_pppoe_pull(l3, end, &key, &proto, &max);
+		if (!l3 || !oo_ip_ok(l3, proto == htons(ETH_P_IP) ? 4 : 6, max)) {
+			st->malformed++;
+			return CVM_OCT_RX_PASS;
+		}
+		pppoe_in = true;
+	}
+
 	if (proto == htons(ETH_P_IP)) {
 		struct iphdr *iph = (struct iphdr *)l3;
 
@@ -296,19 +529,29 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 		st->misses++;
 		return CVM_OCT_RX_PASS;
 	}
-	/* Too big for the way out: the stack fragments or sends the ICMP */
-	if (unlikely(len > READ_ONCE(flow->out->mtu))) {
+	/*
+	 * Too big for the way out: the stack fragments or sends the ICMP.
+	 * Out over PPPoE, the port's MTU less the PPPoE header, and the
+	 * route's (ppp0's) if that's smaller.
+	 */
+	mtu = READ_ONCE(flow->out->mtu) - (flow->out_pppoe ? PPPOE_SES_HLEN : 0);
+	if (flow->mtu && flow->mtu < mtu)
+		mtu = flow->mtu;
+	if (unlikely(len > mtu)) {
 		st->bypassed++;
 		return CVM_OCT_RX_PASS;
 	}
 
 	/*
-	 * The frame now starts where its new Ethernet header (and tag) end at
-	 * the IP header: 4 bytes later for a tag taken off, 4 earlier (into
-	 * the buffer's headroom, CVMX_HELPER_FIRST_MBUFF_SKIP) for one put on.
+	 * The frame now starts where its new Ethernet header, tag and PPPoE
+	 * header end at the IP header: later for a tag or PPPoE header taken
+	 * off, earlier (into the buffer's headroom,
+	 * CVMX_HELPER_FIRST_MBUFF_SKIP) for one put on.
 	 */
+	encap = (flow->out_vlan ? VLAN_HLEN : 0) +
+		(flow->out_pppoe ? PPPOE_SES_HLEN : 0);
 	mac = skb_mac_header(skb);
-	new_mac = l3 - ETH_HLEN - (flow->out_vlan ? VLAN_HLEN : 0);
+	new_mac = l3 - ETH_HLEN - encap;
 	addr = work->packet_ptr.s.addr + (new_mac - mac);
 	/* back counts the 128-byte lines from addr to the buffer's start */
 	if (unlikely((addr >> 7) <
@@ -316,12 +559,24 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 		st->bypassed++;
 		return CVM_OCT_RX_PASS;
 	}
+	/* Built back to front from the IP header: [PPPoE], type, [tag], MACs */
+	p = l3;
+	if (flow->out_pppoe) {
+		p -= PPPOE_SES_HLEN;
+		p[0] = 0x11;
+		p[1] = 0;
+		put_unaligned_be16(OO_PPPOE_SID(flow->out_pppoe), p + 2);
+		put_unaligned_be16(len + 2, p + 4);
+		put_unaligned_be16(key.l3 == 4 ? PPP_IP : PPP_IPV6, p + 6);
+		put_unaligned(htons(ETH_P_PPP_SES), (__be16 *)(p - 2));
+	} else {
+		put_unaligned(proto, (__be16 *)(p - 2));
+	}
 	memcpy(new_mac, flow->eth, sizeof(flow->eth));
 	if (flow->out_vlan) {
 		put_unaligned(htons(ETH_P_8021Q), (__be16 *)(new_mac + 12));
 		put_unaligned_be16(flow->out_tci, new_mac + 14);
 	}
-	put_unaligned(proto, (__be16 *)(l3 - 2));
 	if (new_mac != mac) {
 		work->packet_ptr.s.back += (addr >> 7) -
 					   (work->packet_ptr.s.addr >> 7);
@@ -334,18 +589,27 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 
 		iph->ttl--;
 		if (flow->nat) {
+			if (pppoe_in) {
+				/* PIP didn't check it, so don't recompute it */
+				oo_nat_l4_csum(flow, l4, iph->saddr, iph->daddr,
+					       ports[0], ports[1]);
+			} else {
+				/* PKO fills in the TCP/UDP checksum */
+				l3_offset = l3 - new_mac;
+			}
 			iph->saddr = flow->src;
 			iph->daddr = flow->dst;
 			ports[0] = flow->sport;
 			ports[1] = flow->dport;
-			/* PKO fills in the TCP/UDP checksum */
-			l3_offset = l3 - new_mac;
 		}
 		ip_send_check(iph);
 	} else {
 		/* The hop limit isn't in any checksum */
 		((struct ipv6hdr *)l3)->hop_limit--;
 	}
+
+	if (pppoe_in && unlikely(pppoe_rx_spread))
+		oo_pip_spread(work, key.vlan);
 
 	atomic64_inc(&flow->packets);
 	atomic64_add(len, &flow->bytes);
@@ -500,13 +764,58 @@ static int oo_rule_iif(struct flow_rule *rule)
 }
 
 /*
- * Fill @flow from an nf_flowtable rule for a flow received on @in.
- * Returns OO_OK, or why the flow can't be offloaded.
+ * What the rule doesn't say: whether the flow comes in over PPPoE (the rule
+ * has no PPPoE match and no pop action), and the route's MTU. nf_flowtable's
+ * cookie is the flow's tuple for this direction (nf_flow_offload_init(): the
+ * address of flow->tuplehash[dir].tuple), which stays valid while the
+ * FLOW_CLS_REPLACE call runs. Only read it then, never keep it. Its encap[]
+ * lists the tags and PPPoE session the flow is received with, outermost
+ * first.
+ */
+static enum oo_refusal oo_parse_tuple(const struct flow_offload_tuple *t,
+				      struct oo_flow *flow)
+{
+	int i;
+
+	/* Check it's what the rule was built from */
+	if (t->l3proto != (flow->key.l3 == 4 ? AF_INET : AF_INET6) ||
+	    t->l4proto != flow->key.proto ||
+	    memcmp(&t->src_v6, flow->key.src,
+		   flow->key.l3 == 4 ? 4 : sizeof(flow->key.src)) ||
+	    memcmp(&t->dst_v6, flow->key.dst,
+		   flow->key.l3 == 4 ? 4 : sizeof(flow->key.dst)))
+		return OO_R_COOKIE;
+
+	for (i = 0; i < t->encap_num; i++) {
+		switch (t->encap[i].proto) {
+		case htons(ETH_P_8021Q):
+			/* The rule matches on it; nothing inside PPPoE */
+			if (flow->key.pppoe)
+				return OO_R_PPPOE;
+			break;
+		case htons(ETH_P_PPP_SES):
+			if (flow->key.pppoe)
+				return OO_R_PPPOE;
+			flow->key.pppoe = OO_PPPOE | t->encap[i].id;
+			break;
+		default:
+			return OO_R_VLAN;	/* 802.1ad */
+		}
+	}
+	flow->mtu = t->mtu;
+	return OO_OK;
+}
+
+/*
+ * Fill @flow from an nf_flowtable rule (and its tuple @t) for a flow
+ * received on @in. Returns OO_OK, or why the flow can't be offloaded.
  */
 static enum oo_refusal oo_flow_parse(struct flow_rule *rule,
+				     const struct flow_offload_tuple *t,
 				     struct net_device *in,
 				     struct oo_flow *flow)
 {
+	enum oo_refusal why;
 	struct flow_dissector *dissector = rule->match.dissector;
 	struct flow_match_control control;
 	struct flow_match_basic basic;
@@ -564,6 +873,10 @@ static enum oo_refusal oo_flow_parse(struct flow_rule *rule,
 	flow->key.sport = ports.key->src;
 	flow->key.dport = ports.key->dst;
 
+	why = oo_parse_tuple(t, flow);
+	if (why != OO_OK)
+		return why;
+
 	/* Without NAT, the packet leaves with what it came in with */
 	flow->src = flow->key.src[0];
 	flow->dst = flow->key.dst[0];
@@ -606,8 +919,20 @@ static enum oo_refusal oo_flow_parse(struct flow_rule *rule,
 			flow->out_tci = act->vlan.vid |
 					(act->vlan.prio << VLAN_PRIO_SHIFT);
 			break;
+		case FLOW_ACTION_PPPOE_PUSH:
+			/*
+			 * Out through ppp0: the redirect is to the port under
+			 * it, and the destination MAC the PPPoE server's
+			 * (nft_dev_path_info()). nf_flowtable may list the
+			 * push before or after the tag's; the frame is always
+			 * [tag] PPPoE IP.
+			 */
+			if (flow->out_pppoe)
+				return OO_R_PPPOE;
+			flow->out_pppoe = OO_PPPOE | act->pppoe.sid;
+			break;
 		default:
-			/* PPPoE, tunnels */
+			/* Tunnels */
 			return OO_R_ACTION;
 		}
 	}
@@ -626,6 +951,8 @@ static void oo_flow_remove(struct oo_flow *flow)
 	rhashtable_remove_fast(&oo_cookies, &flow->cookie_node,
 			       oo_cookie_params);
 	atomic_dec(&oo_nflows);
+	if (flow->key.pppoe)
+		atomic_dec(&oo_npppoe);
 	atomic64_inc(&oo_removed);
 	netdev_put(flow->out, &flow->out_tracker);
 	/* The receive path may still be forwarding with it */
@@ -685,7 +1012,9 @@ static int oo_flow_add(struct oo_block_priv *priv, struct flow_cls_offload *f)
 	flow->owner = priv;
 	flow->lastused = jiffies;
 
-	why = oo_flow_parse(flow_cls_offload_flow_rule(f), priv->dev, flow);
+	why = oo_flow_parse(flow_cls_offload_flow_rule(f),
+			    (const struct flow_offload_tuple *)f->cookie,
+			    priv->dev, flow);
 	if (why != OO_OK) {
 		kfree(flow);
 		return oo_flow_refuse(why, -EOPNOTSUPP);
@@ -715,6 +1044,8 @@ static int oo_flow_add(struct oo_block_priv *priv, struct flow_cls_offload *f)
 		goto err_unlock;
 	}
 	netdev_hold(flow->out, &flow->out_tracker, GFP_KERNEL);
+	if (flow->key.pppoe)
+		atomic_inc(&oo_npppoe);
 	atomic_inc(&oo_nflows);
 	mutex_unlock(&oo_lock);
 
@@ -801,12 +1132,10 @@ static int oo_flow_cb(enum tc_setup_type type, void *type_data, void *cb_priv)
 	}
 }
 
-/*
- * Remove the flows into or out of port @dev, or only its VLAN @vlan if set;
- * or, with @owner, the flows one flowtable binding added.
- */
-static void oo_flows_purge(const struct net_device *dev, u16 vlan,
-			   const struct oo_block_priv *owner)
+/* Remove the flows @match() picks */
+static void oo_flows_purge(bool (*match)(const struct oo_flow *flow,
+					 const void *arg),
+			   const void *arg)
 {
 	struct rhashtable_iter iter;
 	struct oo_flow *flow;
@@ -825,17 +1154,48 @@ static void oo_flows_purge(const struct net_device *dev, u16 vlan,
 				resized = true;		/* -EAGAIN */
 				continue;
 			}
-			if (owner ? flow->owner == owner :
-			    (flow->out == dev &&
-			     (!vlan || flow->out_vlan == vlan)) ||
-			    (flow->key.iif == dev->ifindex &&
-			     (!vlan || flow->key.vlan == vlan)))
+			if (match(flow, arg))
 				oo_flow_remove(flow);
 		}
 		rhashtable_walk_stop(&iter);
 		rhashtable_walk_exit(&iter);
 	} while (resized);
 	mutex_unlock(&oo_lock);
+}
+
+/* The flows one flowtable binding added */
+static bool oo_match_owner(const struct oo_flow *flow, const void *owner)
+{
+	return flow->owner == owner;
+}
+
+/* The flows into or out of a port, or only one VLAN of it */
+struct oo_port_vlan {
+	const struct net_device *dev;
+	u16 vlan;		/* OO_TAGGED | VLAN ID, or 0 for all */
+};
+
+static bool oo_match_port(const struct oo_flow *flow, const void *arg)
+{
+	const struct oo_port_vlan *pv = arg;
+
+	return (flow->out == pv->dev &&
+		(!pv->vlan || flow->out_vlan == pv->vlan)) ||
+	       (flow->key.iif == pv->dev->ifindex &&
+		(!pv->vlan || flow->key.vlan == pv->vlan));
+}
+
+static void oo_flows_purge_port(const struct net_device *dev, u16 vlan)
+{
+	struct oo_port_vlan pv = { .dev = dev, .vlan = vlan };
+
+	oo_flows_purge(oo_match_port, &pv);
+}
+
+/* The flows over PPPoE, in or out */
+static bool oo_match_pppoe(const struct oo_flow *flow, const void *arg)
+{
+	return flow->key.pppoe || flow->out_pppoe;
 }
 
 static struct oo_block_priv *oo_block_priv_lookup(struct net_device *dev,
@@ -899,7 +1259,7 @@ static int oo_setup_block(struct net_device *dev, struct Qdisc *sch,
 		if (!block_cb)
 			return -ENOENT;
 		/* Only this flowtable's flows: another may be bound already */
-		oo_flows_purge(dev, 0, priv);
+		oo_flows_purge(oo_match_owner, priv);
 		/*
 		 * flow_indr_block_cb_remove() moves the block_cb off the
 		 * flowtable's cb_list, which nf_flow_offload_tuple() walks
@@ -948,13 +1308,22 @@ static int oo_netdev_event(struct notifier_block *nb, unsigned long event,
 	switch (event) {
 	case NETDEV_DOWN:
 	case NETDEV_CHANGEADDR:
+	case NETDEV_CHANGEMTU:
 	case NETDEV_UNREGISTER:
 		if (oo_drv.is_port(dev))
-			oo_flows_purge(dev, 0, NULL);
+			oo_flows_purge_port(dev, 0);
 		else if (is_vlan_dev(dev) &&
 			 oo_drv.is_port(vlan_dev_priv(dev)->real_dev))
-			oo_flows_purge(vlan_dev_priv(dev)->real_dev,
-				       OO_TAGGED | vlan_dev_priv(dev)->vlan_id, NULL);
+			oo_flows_purge_port(vlan_dev_priv(dev)->real_dev,
+					    OO_TAGGED | vlan_dev_priv(dev)->vlan_id);
+		else if (dev->type == ARPHRD_PPP && atomic_read(&oo_nflows))
+			/*
+			 * A PPPoE session ends (or ppp0's MTU changes): its
+			 * flows know the session only by its ID, so drop all
+			 * PPPoE flows. Those of other sessions come back on
+			 * their next packet in the software path.
+			 */
+			oo_flows_purge(oo_match_pppoe, NULL);
 		break;
 	}
 	return NOTIFY_DONE;
@@ -979,6 +1348,7 @@ static int oo_proc_show(struct seq_file *m, void *v)
 		sum.misses += READ_ONCE(st->misses);
 		sum.bypassed += READ_ONCE(st->bypassed);
 		sum.tx_errors += READ_ONCE(st->tx_errors);
+		sum.malformed += READ_ONCE(st->malformed);
 	}
 
 	seq_printf(m, "driver_hooks %s\n", oo_active ? "yes" :
@@ -990,6 +1360,8 @@ static int oo_proc_show(struct seq_file *m, void *v)
 	seq_printf(m, "no_flow %llu\n", sum.misses);
 	seq_printf(m, "to_stack_mtu %llu\n", sum.bypassed);
 	seq_printf(m, "tx_errors %llu\n", sum.tx_errors);
+	seq_printf(m, "to_stack_malformed %llu\n", sum.malformed);
+	seq_printf(m, "pppoe_flows %d\n", atomic_read(&oo_npppoe));
 	seq_printf(m, "flowtable_binds %lld\n", atomic64_read(&oo_binds));
 	seq_printf(m, "flowtable_unbinds %lld\n", atomic64_read(&oo_unbinds));
 	seq_printf(m, "flows_offered %lld\n", atomic64_read(&oo_offered));
@@ -1033,6 +1405,8 @@ static int __init oo_init(void)
 	if (err)
 		goto err_notifier;
 
+	if (pppoe_rx_spread)
+		oo_pip_masks(true);
 	err = oo_drv.reg(&oo_ops);
 	if (err)
 		goto err_indr;
@@ -1042,6 +1416,8 @@ static int __init oo_init(void)
 	return 0;
 
 err_indr:
+	if (pppoe_rx_spread)
+		oo_pip_masks(false);
 	flow_indr_dev_unregister(oo_indr_setup, NULL, oo_block_release);
 err_notifier:
 	unregister_netdevice_notifier(&oo_netdev_nb);
@@ -1066,6 +1442,8 @@ static void __exit oo_exit(void)
 		rhashtable_destroy(&oo_flows);
 		rhashtable_free_and_destroy(&oo_cookies, oo_flow_free, NULL);
 		rcu_barrier();	/* kfree_rcu() of flows removed before */
+		if (pppoe_rx_spread)
+			oo_pip_restore();
 		oo_put_driver();
 	}
 	proc_remove(oo_proc);

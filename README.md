@@ -6,8 +6,9 @@ A small patch to the Octeon ethernet driver plus a kmod that forwards flows hand
 nf_flowtable (fw4 `flow_offloading_hw`). The kernel's vermagic stays the same as the official
 release, so official packages and kmods still install.
 
-Offloads IPv4/IPv6 TCP and UDP between the ethernet ports, IPv4 NAT, and single 802.1Q tags.
-PPPoE, IPv6 NAT, tunnels and so on stay in the software path.
+Offloads IPv4/IPv6 TCP and UDP between the ethernet ports, IPv4 NAT, single 802.1Q tags, and
+PPPoE (IPv4 and IPv6, untagged or in one tag) on either side. IPv6 NAT, tunnels and so on stay in
+the software path.
 
 ## Build
 
@@ -34,6 +35,18 @@ Ready-built images and the kmod for each 25.12 release are on the
 `.github/workflows/build.yml`. Development happens on main, whose builds are kept with the CI
 run for testing; a tag `openwrt-<version>` marks the code released for that OpenWrt version.
 
+## PPPoE
+
+nf_flowtable hands PPPoE flows over with the port under ppp0 as the way in and out, the PPPoE
+server's MAC as the destination, and a PPPoE push for the session. The rule has no PPPoE match,
+so the module reads the session from nf_flowtable's flow tuple (the rule's cookie). Received
+PPPoE packets are checked in software (PIP doesn't parse IP inside PPPoE): the header, lengths
+and the IPv4 header checksum. A NAT'd L4 checksum is updated in place rather than recomputed by
+PKO, so a corrupt packet stays corrupt. Packets bigger than ppp0's MTU (1492) go to the stack.
+When a PPP device goes down or changes MTU, all PPPoE flows are dropped from the offload and come
+back through the software path. `pppoe_flows` in `/proc/octeon_offload` counts the ones received
+over PPPoE, and `to_stack_malformed` counts PPPoE packets whose headers didn't check out.
+
 ## Multi-core receive
 
 Stock octeon-ethernet receives on one POW group, so one core handles every packet. These images
@@ -46,6 +59,13 @@ The driver is built in, so the parameter can only go on the command line (it is 
 runtime). It goes in the image's command line (`CMDLINE` in target/linux/octeon/image/Makefile,
 appended to the one U-Boot passes), not in `CONFIG_CMDLINE`, so the kernel config and the vermagic
 stay the same. On a stock image you can add it to U-Boot's `bootcmd` instead.
+
+PIP doesn't look inside PPPoE, so with one PPPoE session all its packets get the same tag and
+land on one core. `options octeon-offload pppoe_rx_spread=1` (in `/etc/modules.d/`; it only takes
+effect when the module loads) makes each port that forwards PPPoE tag non-IP packets by the
+session ID and the inner IPv4 addresses and ports (or 12 bytes of the IPv6 source address), so
+PPPoE flows spread over the cores too. It is off by default until it has been measured on
+hardware; the module puts the PIP settings back when it unloads.
 
 The offload is safe on several cores at once: the counters are per CPU, and
 `cvm_oct_offload_xmit()` sends under the same per-queue lock as `cvm_oct_xmit()`.
