@@ -192,9 +192,6 @@ jobs:
     needs: [ releases, build ]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -275,5 +272,15 @@ jobs:
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
+
+  # Its own job, as in GitHub's example: deploy-pages right after the upload, in the same job,
+  # sometimes doesn't find the artifact yet ("No artifacts named github-pages")
+  pages:
+    needs: publish
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
       - id: deploy
         uses: actions/deploy-pages@v4
