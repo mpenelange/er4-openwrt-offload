@@ -31,6 +31,18 @@ and the images built with it, and the feed lists every version: going back is
 `apk add kmod-octeon-offload=<kernel>-r<N>` (e.g. `=6.12.112-r7`), or flashing that release's
 image.
 
+### Packages you add
+
+A sysupgrade keeps your settings, not the packages you added with apk: the new image replaces
+the whole root file system. The images carry `apk-restore` for that: during the sysupgrade it
+saves, with the settings, the names of the packages you asked for (`/etc/apk/world` beyond the
+image's own), and on the new image's first boot it installs them again from the feeds, once
+they can be reached, as built for the new release. Progress is in `logread -e apk-restore`;
+anything that couldn't be installed (dropped or renamed in the new release) is listed in
+`/etc/apk-restore.failed`. Packages you removed from the image come back, and versions you
+pinned (`apk add foo=1.2`) become the newest again. A sysupgrade that doesn't keep the settings
+(`-n`) keeps no packages either.
+
 The feed is at `https://mpenelange.github.io/er4-openwrt-offload/<openwrt version>/packages.adb`,
 signed with [keys/er4-offload.pem](keys/er4-offload.pem). On an image without it:
 

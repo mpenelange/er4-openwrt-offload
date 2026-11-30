@@ -1,0 +1,64 @@
+#!/bin/sh /etc/rc.common
+# Installs again the packages that were added with apk before a sysupgrade
+# (/etc/apk-restore.list, saved with the settings by
+# /lib/upgrade/apk-restore.sh), once the feeds can be reached. Runs in the
+# background; progress is in the log (logread -e apk-restore). What can't be
+# installed (dropped or renamed in the new release) is listed in
+# /etc/apk-restore.failed.
+
+START=99
+
+LIST=/etc/apk-restore.list
+FAILED=/etc/apk-restore.failed
+
+log() {
+	logger -t apk-restore -p "daemon.$1" "$2"
+}
+
+missing() {
+	local p
+	for p in $(cat "$LIST"); do
+		apk info -e "$p" >/dev/null 2>&1 || echo "$p"
+	done
+}
+
+restore() {
+	local todo p failed= tries=0
+	todo=$(missing)
+	if [ -z "$todo" ]; then
+		rm -f "$LIST"
+		return 0
+	fi
+	todo=$(echo $todo)
+	log notice "installing again: $todo"
+	# the network (PPPoE, DHCP on the WAN) may take a while
+	until apk update >/dev/null 2>&1; do
+		tries=$((tries + 1))
+		if [ $tries -ge 60 ]; then
+			log err "no package feeds after 30 minutes: trying again on the next boot"
+			return 1
+		fi
+		sleep 30
+	done
+	apk add $todo >/dev/null 2>&1
+	# What's still missing, one at a time, so one that's gone doesn't stop the
+	# others. apk's exit status also counts errors from before (a package
+	# flagged broken), so what counts is what's installed afterwards.
+	for p in $(missing); do
+		apk add "$p" >/dev/null 2>&1
+		apk info -e "$p" >/dev/null 2>&1 || failed="$failed $p"
+	done
+	rm -f "$LIST"
+	if [ -n "$failed" ]; then
+		echo $failed > "$FAILED"
+		log err "could not install:$failed (listed in $FAILED)"
+	else
+		rm -f "$FAILED"
+		log notice "done"
+	fi
+}
+
+start() {
+	[ -s "$LIST" ] || return 0
+	( restore ) </dev/null >/dev/null 2>&1 &
+}

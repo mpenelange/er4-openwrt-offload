@@ -12,9 +12,12 @@
 # be installed or flashed again. A build whose version is already released only adds files that
 # release lacks (a new OpenWrt release); changed code needs a new PKG_RELEASE.
 #
+# apk-restore (package/utils) rides along: built here, in the feed and the releases. A change to
+# it also needs a new PKG_RELEASE of kmod-octeon-offload to be released.
+#
 # The images: the base's package set (the official one) without attended sysupgrade (owut and
-# the LuCI app: they'd flash an official image, which lacks patch 703), plus the kmods and the
-# feed, in openwrt-<version> (replaced on every run: the newest kmods, and OpenWrt's newest
+# the LuCI app: they'd flash an official image, which lacks patch 703), plus the kmods,
+# apk-restore and the feed, in openwrt-<version> (replaced on every run: the newest kmods, and OpenWrt's newest
 # packages for that release) and in octeon-offload-r<N>.
 #
 # The feed: <pages>/<openwrt version>/packages.adb, signed with FEED_SIGN_KEY (the public key
@@ -97,16 +100,17 @@ jobs:
           # Only patch 703's header (see the top of this file)
           (cd "$kdir" && git apply --include='arch/mips/include/asm/octeon/octeon-ethernet-offload.h' "$GITHUB_WORKSPACE"/src/patches/octeon-$kv/*.patch)
           test -f "$kdir/arch/mips/include/asm/octeon/octeon-ethernet-offload.h"
-          cp -r ../src/package/kernel/octeon-offload ../src/package/kernel/octeon-crypto-aes package/
+          cp -r ../src/package/kernel/octeon-offload ../src/package/kernel/octeon-crypto-aes ../src/package/utils/apk-restore package/
           ./scripts/feeds update base >/dev/null
           ./scripts/feeds install -p base -a >/dev/null
           printf '%s\n' CONFIG_PACKAGE_kmod-octeon-offload=m CONFIG_PACKAGE_kmod-octeon-crypto-aes=m \
-            CONFIG_PACKAGE_kmod-octeon-crypto-aes-test=m '# CONFIG_ALL_KMODS is not set' '# CONFIG_ALL is not set' >> .config
+            CONFIG_PACKAGE_kmod-octeon-crypto-aes-test=m CONFIG_PACKAGE_apk-restore=m \
+            '# CONFIG_ALL_KMODS is not set' '# CONFIG_ALL is not set' >> .config
           make defconfig >/dev/null
-          make package/octeon-offload/compile package/octeon-crypto-aes/compile -j"$(nproc)" ||
-            make package/octeon-offload/compile package/octeon-crypto-aes/compile -j1 V=s
+          make package/octeon-offload/compile package/octeon-crypto-aes/compile package/apk-restore/compile -j"$(nproc)" ||
+            make package/octeon-offload/compile package/octeon-crypto-aes/compile package/apk-restore/compile -j1 V=s
           mkdir ../out
-          find bin -name 'kmod-octeon-*.apk' -exec cp {} ../out/ \;
+          find bin \( -name 'kmod-octeon-*.apk' -o -name 'apk-restore-*.apk' \) -exec cp {} ../out/ \;
           ls -la ../out
 
       - name: Kernel dependency matches the official kernel
@@ -132,7 +136,7 @@ jobs:
           mkdir -p ../art/feed
           cp ../kernel.txt ../out/*.apk ../art/
           for t in $(gh release list --limit 200 --json tagName -q '.[].tagName' | grep '^octeon-offload-r'); do
-            gh release download "$t" -p "kmod-octeon-*-$kver-r*.apk" -D ../art/feed --skip-existing 2>/dev/null || true
+            gh release download "$t" -p "kmod-octeon-*-$kver-r*.apk" -p 'apk-restore-*.apk' -D ../art/feed --skip-existing 2>/dev/null || true
           done
           for f in ../out/*.apk; do [ -e "../art/feed/${f##*/}" ] || cp "$f" ../art/feed/; done
           umask 077; printf '%s\n' "$KEY" > ../feed.key; umask 022
@@ -157,7 +161,7 @@ jobs:
           tar --zstd -xf ib/openwrt-imagebuilder-*.tar.zst -C ib
           b=$(find ib -mindepth 1 -maxdepth 1 -type d -name 'openwrt-imagebuilder-*')
           # the kmods, as local packages, and the feed for later ones
-          cp out/kmod-octeon-offload-*.apk out/kmod-octeon-crypto-aes-[0-9]*.apk "$b/packages/"
+          cp out/kmod-octeon-offload-*.apk out/kmod-octeon-crypto-aes-[0-9]*.apk out/apk-restore-*.apk "$b/packages/"
           mkdir -p files/etc/apk/keys files/etc/apk/repositories.d
           cp src/keys/er4-offload.pem files/etc/apk/keys/
           echo "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/$REL/packages.adb" \
@@ -165,12 +169,12 @@ jobs:
           drop='owut luci-app-attendedsysupgrade attendedsysupgrade-common'
           pkgs=$(cut -d' ' -f1 ib/*-base.manifest | grep -vxF -f <(echo "$drop" | tr ' ' '\n'))
           make -C "$b" image PROFILE=ubnt_edgerouter-4 FILES="$PWD/files" EXTRA_IMAGE_NAME="offload-r$N" \
-            PACKAGES="$(echo $pkgs) kmod-octeon-offload kmod-octeon-crypto-aes $(printf -- '-%s ' $drop)"
+            PACKAGES="$(echo $pkgs) kmod-octeon-offload kmod-octeon-crypto-aes apk-restore $(printf -- '-%s ' $drop)"
           bin="$b/bin/targets/$TARGET"
           # (no initramfs: the ImageBuilder doesn't make one; the base's is in openwrt-<version>)
           cp "$bin"/*-squashfs-sysupgrade.tar "$bin"/*.manifest art/images/
           m=$(echo art/images/*.manifest)
-          for p in kmod-octeon-offload kmod-octeon-crypto-aes; do
+          for p in kmod-octeon-offload kmod-octeon-crypto-aes apk-restore; do
             grep -q "^$p - .*-r" "$m" || { echo "::error::$p isn't in the image"; exit 1; }
           done
           grep "^kmod-octeon-offload - " "$m" | grep -q -- "-r$N\$" || { echo "::error::the image has another kmod-octeon-offload than r$N"; exit 1; }
