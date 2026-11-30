@@ -34,14 +34,15 @@ image.
 ### Packages you add
 
 A sysupgrade keeps your settings, not the packages you added with apk: the new image replaces
-the whole root file system. The images carry `apk-restore` for that: during the sysupgrade it
+the whole root file system. The images carry `apk-restore` for that. With `sysupgrade -k` (in
+LuCI: "Include in backup a list of current installed packages") it
 saves, with the settings, the names of the packages you asked for (`/etc/apk/world` beyond the
 image's own), and on the new image's first boot it installs them again from the feeds, once
 they can be reached, as built for the new release. Progress is in `logread -e apk-restore`;
 anything that couldn't be installed (dropped or renamed in the new release) is listed in
 `/etc/apk-restore.failed`. Packages you removed from the image come back, and versions you
-pinned (`apk add foo=1.2`) become the newest again. A sysupgrade that doesn't keep the settings
-(`-n`) keeps no packages either.
+pinned (`apk add foo=1.2`) become the newest again. Without `-k`, or with `-n` (settings not
+kept), the new image starts with only its own packages.
 
 The feed is at `https://mpenelange.github.io/er4-openwrt-offload/<openwrt version>/packages.adb`,
 signed with [keys/er4-offload.pem](keys/er4-offload.pem). On an image without it:
