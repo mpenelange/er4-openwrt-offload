@@ -1,8 +1,8 @@
-# Builds the EdgeRouter 4 image: OpenWrt's own config plus patch 703, nothing else in the kernel
-# and no kmods. The kmods come from their own releases and apk feed (kmod.yml); the image carries
-# that feed and its public key (keys/er4-offload.pem), so after flashing
-#   apk update && apk add kmod-octeon-offload
-# turns the offload on.
+# Builds the EdgeRouter 4 base: OpenWrt's own config plus patch 703, nothing else in the kernel,
+# and the ImageBuilder that comes with it. The base is the slow part (hours): it only changes
+# with OpenWrt or patch 703. The images people flash are assembled from its ImageBuilder by
+# kmod.yml, in minutes, with the kmods (kmod-octeon-offload, kmod-octeon-crypto-aes) and their
+# apk feed in them, so every kmod release gets images without rebuilding the base.
 #
 # main is where development happens. A push there builds the newest OpenWrt release of
 # SERIES and keeps the images with the run (a test build, never published). The patch comes
@@ -10,13 +10,12 @@
 #
 # A tag "openwrt-<version>" (e.g. openwrt-25.12.6) publishes: it builds that OpenWrt release
 # from the tagged commit, checks that the kernel matches the official one (so official kmods
-# install) and publishes the GitHub release of the same name, replacing all its files. To ship
-# a fix for a release, move its tag:
+# install), puts its ImageBuilder and manifest in the GitHub release of the same name and starts
+# kmod.yml, which assembles that release's images. To ship a fix for a release, move its tag:
 #   git tag -f openwrt-25.12.6 && git push -f origin openwrt-25.12.6
 #
 # Weekly: when OpenWrt has a new point release of a series that has tags here, it tags the
-# newest tag's commit for it (code already released, not main's) and builds it. Publishing starts
-# kmod.yml, which builds the kmods for every release with a tag. By hand: on a
+# newest tag's commit for it (code already released, not main's) and builds it. By hand: on a
 # tag, rebuild that release; on main, a test build of any release, or of OpenWrt main (a
 # snapshot, an early warning for the next kernel).
 name: Image
@@ -31,7 +30,7 @@ on:
     branches: [ main ]
     # paths only apply to branches; a tag push always builds
     tags: [ 'openwrt-*' ]
-    paths: [ 'patches/**', 'keys/**', '.github/workflows/image.yml' ]
+    paths: [ 'patches/**', '.github/workflows/image.yml' ]
   schedule:
     - cron: '17 5 * * 1'
 
@@ -133,22 +132,18 @@ jobs:
           echo "OpenWrt $REF builds octeon with kernel $kv"
           [ -d "../src/patches/octeon-$kv" ] || { echo "::error::no patch for kernel $kv: patches/octeon-$kv/ is missing (port patch 703 first)"; exit 1; }
           cp ../src/patches/octeon-$kv/*.patch "target/linux/octeon/patches-$kv/"
-          # The kmod feed and its key (files in the image, not kernel config)
-          mkdir -p files/etc/apk/keys files/etc/apk/repositories.d
-          cp ../src/keys/er4-offload.pem files/etc/apk/keys/
-          if [ "$REL" != snapshot ]; then
-            echo "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/$REL/packages.adb" \
-              > files/etc/apk/repositories.d/er4-offload.list
-          fi
           ./scripts/feeds update -a
           ./scripts/feeds install -a
           curl -fsSL "$DL/config.buildinfo" -o .config
           # The official config decides the kernel's vermagic and stays as it is. Only what doesn't
-          # touch the kernel config is turned off: the SDK, ImageBuilder, toolchain tarball and
-          # all userspace packages (hours of building nobody here uses).
-          sed -i -e '/^CONFIG_SDK=/d' -e '/^CONFIG_IB=/d' -e '/^CONFIG_MAKE_TOOLCHAIN=/d' -e '/^CONFIG_ALL_NONSHARED=/d' .config
-          printf '%s\n' '# CONFIG_SDK is not set' '# CONFIG_IB is not set' \
+          # touch the kernel config is turned off: the SDK, toolchain tarball and all userspace
+          # packages (hours of building nobody here uses). The ImageBuilder stays on, as in the
+          # official config: kmod.yml assembles the images with it. Without the userspace
+          # packages it takes them from OpenWrt's feeds, like the official one.
+          sed -i -e '/^CONFIG_SDK=/d' -e '/^CONFIG_MAKE_TOOLCHAIN=/d' -e '/^CONFIG_ALL_NONSHARED=/d' .config
+          printf '%s\n' '# CONFIG_SDK is not set' \
             '# CONFIG_MAKE_TOOLCHAIN is not set' '# CONFIG_ALL_NONSHARED is not set' >> .config
+          grep -qx 'CONFIG_IB=y' .config || { echo "::error::the official config has no ImageBuilder"; exit 1; }
           make defconfig
 
       - name: Image
@@ -195,12 +190,21 @@ jobs:
             echo "::warning::vermagic differs from today's official snapshot"
           fi
 
-      - name: Collect the images
+      # The base's own ER-4 images stay with the run (a test build to flash); the release gets the
+      # ImageBuilder, the base manifest (the package set kmod.yml assembles) and the initramfs
+      - name: Collect
         run: |
           bin=openwrt/bin/targets/$TARGET
-          mkdir out
-          cp "$bin"/*ubnt_edgerouter-4-squashfs-sysupgrade.tar "$bin"/*ubnt_edgerouter-4-initramfs-kernel.bin "$bin"/*.manifest out/
+          mkdir out ib
+          cp "$bin"/*ubnt_edgerouter-4-squashfs-sysupgrade.tar "$bin"/*ubnt_edgerouter-4-initramfs-kernel.bin out/
+          # the initramfs too: the ImageBuilder doesn't make one (first install, recovery)
+          cp "$bin"/*imagebuilder*.tar.zst "$bin"/*ubnt_edgerouter-4-initramfs-kernel.bin ib/
+          m=$(basename "$bin"/*.manifest)
+          cp "$bin/$m" "ib/${m%.manifest}-base.manifest"
+          cp ib/* out/
           (cd out && sha256sum * > sha256sums)
+          (cd ib && sha256sum * > base-sha256sums)
+          ls -la out ib
 
       # kept with the run too, so a failed publish doesn't lose the build
       - uses: actions/upload-artifact@v4
@@ -216,23 +220,25 @@ jobs:
           TAG: ${{ github.ref_name }}
           REL: ${{ steps.rel.outputs.release }}
         run: |
-          kernel=$(grep '^kernel - ' out/*.manifest | cut -d' ' -f3)
-          notes="OpenWrt $REL for the Ubiquiti EdgeRouter 4: the official build with patch 703 (the driver hooks the offload needs), nothing else.
+          kernel=$(grep '^kernel - ' ib/*-base.manifest | cut -d' ' -f3)
+          notes="OpenWrt $REL for the Ubiquiti EdgeRouter 4, with the hardware offload: the official build plus patch 703 (the driver hooks the offload needs) and kmod-octeon-offload and kmod-octeon-crypto-aes installed and turned on.
           Kernel $kernel: the same as the official release, so packages and kmods from downloads.openwrt.org install.
 
-          The offload itself is a kmod, from the feed this image carries: \`apk update && apk add kmod-octeon-offload\`. Every kmod version is also a release here (octeon-offload-r*). After a sysupgrade, install it again.
+          Flash the sysupgrade image (\`sysupgrade -v <file>\`); its name says which kmod release it carries (offload-r<N>). Newer kmods come from the feed the image carries: \`apk update && apk upgrade kmod-octeon-offload\`. Every kmod release (octeon-offload-r*) keeps its own images and apks, to go back to.
 
-          Built from $(git -C src rev-parse --short HEAD)."
+          The ImageBuilder here is the one these images are assembled with (patch 703's kernel; everything else from OpenWrt's feeds). Base built from $(git -C src rev-parse --short HEAD)."
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            # the tag moved (a fix) or a rebuild by hand: the release becomes this build, and files
-            # it no longer has (an older kmod's apk, say) go
-            gh release upload "$TAG" out/* --clobber -R "$GITHUB_REPOSITORY"
+            # The tag moved (a fix) or a rebuild by hand: the base files become this build's.
+            # Images stay until kmod.yml replaces them with ones from this ImageBuilder; any other
+            # file the base no longer has goes.
+            gh release upload "$TAG" ib/* --clobber -R "$GITHUB_REPOSITORY"
             for a in $(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name'); do
-              [ -e "out/$a" ] || gh release delete-asset "$TAG" "$a" -y -R "$GITHUB_REPOSITORY"
+              case "$a" in *-offload-r*-sysupgrade.tar|*-offload-r*.manifest|sha256sums) continue ;; esac
+              [ -e "ib/$a" ] || gh release delete-asset "$TAG" "$a" -y -R "$GITHUB_REPOSITORY"
             done
             gh release edit "$TAG" --notes "$notes" -R "$GITHUB_REPOSITORY"
           else
-            gh release create "$TAG" out/* -R "$GITHUB_REPOSITORY" --verify-tag --title "OpenWrt $REL for the EdgeRouter 4" --notes "$notes"
+            gh release create "$TAG" ib/* -R "$GITHUB_REPOSITORY" --verify-tag --title "OpenWrt $REL for the EdgeRouter 4" --notes "$notes"
           fi
-          # kmods for this release's kernel, and the feed it points at
+          # The images, the kmods for this release's kernel, and the feed
           gh workflow run kmod.yml -R "$GITHUB_REPOSITORY" --ref main

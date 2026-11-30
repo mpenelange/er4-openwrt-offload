@@ -13,15 +13,23 @@ PPTP, tunnels ending on the router and so on stay in the software path.
 
 ## Install
 
-1. Flash the image from the `openwrt-<version>` release (sysupgrade as usual). It is the official
-   OpenWrt build plus patch 703 (the driver hooks), with the same kernel, so official packages and
-   kmods install as usual. It carries this project's kmod feed and its signing key.
-2. Install the offload: `apk update && apk add kmod-octeon-offload`. Counters are in
-   `/proc/octeon_offload`. For IPsec, also `apk add kmod-octeon-crypto-aes`.
+Flash the sysupgrade image from the `openwrt-<version>` release (`sysupgrade -v <file>`). It is
+the official OpenWrt build plus patch 703 (the driver hooks), with the same kernel, so official
+packages and kmods install as usual, and with the offload already in it:
+`kmod-octeon-offload` (flow offload turned on in fw4, packet steering on all cores) and
+`kmod-octeon-crypto-aes`. Counters are in `/proc/octeon_offload`. The image's name says which
+kmod release it carries (`offload-r<N>`). The release also has the initramfs image (first
+installs, recovery: it has the kernel but not the kmods) and the ImageBuilder the images are made
+with.
 
-Every kmod version stays available: each is its own release (`octeon-offload-r<N>`), and the feed
-lists them all, so going back is `apk add kmod-octeon-offload=<kernel>-r<N>` (e.g.
-`=6.12.112-r7`). A sysupgrade drops apk-installed packages: install the kmod again afterwards.
+The images leave out OpenWrt's attended sysupgrade (owut and its LuCI app): it would flash an
+official image, which lacks patch 703. To upgrade, flash a newer image from here.
+
+Newer kmods come from the feed the image carries, without flashing: `apk update && apk upgrade
+kmod-octeon-offload`. Every kmod release stays available as `octeon-offload-r<N>`, with its apks
+and the images built with it, and the feed lists every version: going back is
+`apk add kmod-octeon-offload=<kernel>-r<N>` (e.g. `=6.12.112-r7`), or flashing that release's
+image.
 
 The feed is at `https://mpenelange.github.io/er4-openwrt-offload/<openwrt version>/packages.adb`,
 signed with [keys/er4-offload.pem](keys/er4-offload.pem). On an image without it:
@@ -33,12 +41,19 @@ echo https://mpenelange.github.io/er4-openwrt-offload/25.12.6/packages.adb > /et
 
 ## Build
 
-CI does both (`.github/workflows/`): `image.yml` builds the image, `kmod.yml` the kmods. Development
-happens on main. A push there builds a test image (kept with the run) and the kmods; a kmod whose
-`PKG_RELEASE` isn't released yet is published as `octeon-offload-r<N>` and added to the feed. A
-tag `openwrt-<version>` publishes the image for that OpenWrt release.
+CI (`.github/workflows/`) splits the slow part from the fast one:
 
-The image, by hand:
+- `image.yml` builds the base: OpenWrt from source with patch 703 (hours), and its ImageBuilder.
+  It only runs for a new OpenWrt release or a change to the patch. A tag `openwrt-<version>`
+  publishes that release's ImageBuilder, base manifest and initramfs; a push to main is a test
+  build.
+- `kmod.yml` builds the kmods with the official SDK and assembles the images from the
+  ImageBuilder (minutes): the base's package set, without attended sysupgrade, plus the kmods and
+  the feed. Every run replaces the images in `openwrt-<version>`; a kmod whose `PKG_RELEASE`
+  isn't released yet is published as `octeon-offload-r<N>`, with its images, and added to the
+  feed. It runs on a push to main that touches the packages, and after every base build.
+
+Development happens on main. The base, by hand:
 
 ```sh
 git clone --branch v25.12.6 https://github.com/openwrt/openwrt.git
@@ -47,6 +62,13 @@ cp ../er4-openwrt-offload/patches/octeon-6.12/*.patch target/linux/octeon/patche
 ./scripts/feeds update -a && ./scripts/feeds install -a
 curl -fLo .config https://downloads.openwrt.org/releases/25.12.6/targets/octeon/generic/config.buildinfo
 make defconfig && make -j$(nproc) IGNORE_ERRORS=m
+```
+
+An image from its ImageBuilder (`bin/targets/octeon/generic/openwrt-imagebuilder-*.tar.zst`, or
+the one in the release), with the kmods' apks in its `packages/`:
+
+```sh
+make image PROFILE=ubnt_edgerouter-4 PACKAGES="kmod-octeon-offload kmod-octeon-crypto-aes -owut -luci-app-attendedsysupgrade"
 ```
 
 The kernel's vermagic must match the official one, or official kmods (and ours) won't install:
@@ -131,7 +153,7 @@ module puts the PIP settings back when it unloads.
 
 ## IPsec crypto
 
-`kmod-octeon-crypto-aes` (a separate apk, not in the image) registers `aes`, `cbc(aes)`, `ctr(aes)`
+`kmod-octeon-crypto-aes` (in the images, and in the feed) registers `aes`, `cbc(aes)`, `ctr(aes)`
 and `gcm(aes)` on the cores' COP2 AES and GF(2^128) units, at a priority above the generic code.
 xfrm and strongSwan pick them up without any configuration: `rfc4106(gcm(aes))` comes from the
 kernel's template, and AES-CBC with HMAC from `authenc` over it and octeon-sha1/sha256.

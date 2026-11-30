@@ -1,16 +1,21 @@
 # Builds the kmods (kmod-octeon-offload, kmod-octeon-crypto-aes) with the official OpenWrt SDK
-# for every OpenWrt release that has an image here (an openwrt-<version> tag), publishes each
-# new kmod version as its own release, and serves all of them as a signed apk feed on GitHub
-# Pages.
+# for every OpenWrt release that has a base here (an openwrt-<version> tag), assembles that
+# release's images with them (from the base's ImageBuilder, image.yml), publishes each new kmod
+# version as its own release, and serves all of them as a signed apk feed on GitHub Pages.
 #
 # The image's kernel is the official one (image.yml checks it), so kmods built with the official
 # SDK fit it. The SDK's kernel tree only lacks patch 703's header: the kmod reaches the patched
 # driver through symbol_get(), so the header is all it needs.
 #
 # Releases never change once published: octeon-offload-r<N> (N is kmod-octeon-offload's
-# PKG_RELEASE) holds that version's apks for every OpenWrt release, so any version can be
-# installed again. A build whose version is already released only adds apks that release lacks
-# (a new OpenWrt release); changed code needs a new PKG_RELEASE.
+# PKG_RELEASE) holds that version's apks and images for every OpenWrt release, so any version can
+# be installed or flashed again. A build whose version is already released only adds files that
+# release lacks (a new OpenWrt release); changed code needs a new PKG_RELEASE.
+#
+# The images: the base's package set (the official one) without attended sysupgrade (owut and
+# the LuCI app: they'd flash an official image, which lacks patch 703), plus the kmods and the
+# feed, in openwrt-<version> (replaced on every run: the newest kmods, and OpenWrt's newest
+# packages for that release) and in octeon-offload-r<N>.
 #
 # The feed: <pages>/<openwrt version>/packages.adb, signed with FEED_SIGN_KEY (the public key
 # is keys/er4-offload.pem, which the images carry), listing every published version.
@@ -135,6 +140,44 @@ jobs:
             --sign ../../feed.key --output packages.adb *.apk)
           rm -f ../feed.key
           ls -la ../art/feed
+
+      # The images, from the base's ImageBuilder (release openwrt-<version>, image.yml)
+      - name: Images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REL: ${{ matrix.rel }}
+          N: ${{ needs.releases.outputs.version }}
+        run: |
+          mkdir -p ib art/images
+          if ! (cd src && gh release download "openwrt-$REL" -D ../ib -p 'openwrt-imagebuilder-*' -p '*-base.manifest' -p base-sha256sums); then
+            echo "::warning::openwrt-$REL has no ImageBuilder (build its base again: image.yml): no images"
+            exit 0
+          fi
+          (cd ib && sha256sum -c --ignore-missing base-sha256sums)
+          tar --zstd -xf ib/openwrt-imagebuilder-*.tar.zst -C ib
+          b=$(find ib -mindepth 1 -maxdepth 1 -type d -name 'openwrt-imagebuilder-*')
+          # the kmods, as local packages, and the feed for later ones
+          cp out/kmod-octeon-offload-*.apk out/kmod-octeon-crypto-aes-[0-9]*.apk "$b/packages/"
+          mkdir -p files/etc/apk/keys files/etc/apk/repositories.d
+          cp src/keys/er4-offload.pem files/etc/apk/keys/
+          echo "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/$REL/packages.adb" \
+            > files/etc/apk/repositories.d/er4-offload.list
+          drop='owut luci-app-attendedsysupgrade attendedsysupgrade-common'
+          pkgs=$(cut -d' ' -f1 ib/*-base.manifest | grep -vxF -f <(echo "$drop" | tr ' ' '\n'))
+          make -C "$b" image PROFILE=ubnt_edgerouter-4 FILES="$PWD/files" EXTRA_IMAGE_NAME="offload-r$N" \
+            PACKAGES="$(echo $pkgs) kmod-octeon-offload kmod-octeon-crypto-aes $(printf -- '-%s ' $drop)"
+          bin="$b/bin/targets/$TARGET"
+          # (no initramfs: the ImageBuilder doesn't make one; the base's is in openwrt-<version>)
+          cp "$bin"/*-squashfs-sysupgrade.tar "$bin"/*.manifest art/images/
+          m=$(echo art/images/*.manifest)
+          for p in kmod-octeon-offload kmod-octeon-crypto-aes; do
+            grep -q "^$p - .*-r" "$m" || { echo "::error::$p isn't in the image"; exit 1; }
+          done
+          grep "^kmod-octeon-offload - " "$m" | grep -q -- "-r$N\$" || { echo "::error::the image has another kmod-octeon-offload than r$N"; exit 1; }
+          for p in $drop; do ! grep -q "^$p - " "$m" || { echo "::error::$p is in the image"; exit 1; }; done
+          [ "$(grep '^kernel - ' "$m")" = "$(grep '^kernel - ' ib/*-base.manifest)" ] || { echo "::error::the image's kernel isn't the base's"; exit 1; }
+          (cd art/images && sha256sum * > sha256sums)
+          ls -la art/images
       - uses: actions/upload-artifact@v4
         with:
           name: kmods-${{ matrix.rel }}
@@ -161,12 +204,18 @@ jobs:
         run: |
           tag=octeon-offload-r$N
           mkdir new
-          for d in art/kmods-*; do cp "$d"/*.apk new/; done
+          for d in art/kmods-*; do
+            cp "$d"/*.apk new/
+            r=${d#art/kmods-}
+            [ -s "$d/images/sha256sums" ] || continue
+            cp "$d"/images/*.tar "$d"/images/*.manifest new/
+            cp "$d/images/sha256sums" "new/openwrt-$r-offload-r$N.sha256sums"
+          done
           ls new
           if gh release view "$tag" >/dev/null 2>&1; then
             # Published files never change: only add what the release lacks (a new OpenWrt release)
             have=$(gh release view "$tag" --json assets -q '.assets[].name')
-            for f in new/*.apk; do
+            for f in new/*; do
               if echo "$have" | grep -qx "$(basename "$f")"; then
                 echo "$(basename "$f") is already in $tag (a code change needs a new PKG_RELEASE)"
               else
@@ -178,14 +227,29 @@ jobs:
             notes="kmod-octeon-offload r$N, with kmod-octeon-crypto-aes, for:
           $rels
 
-          Needs an image with patch 703 (the openwrt-<version> releases here). On a stock kernel the offload kmod loads and offloads nothing.
+          The images here (offload-r$N) are the openwrt-<version> images with this kmod release: flash one to go back to it whole.
 
-          From the feed the images carry: \`apk update && apk add kmod-octeon-offload\` (this version: \`apk add kmod-octeon-offload=<kernel>-r$N\`). Or the file: \`apk add --allow-untrusted kmod-octeon-offload-<kernel>-r$N.apk\`.
+          The apks need an image with patch 703 (any openwrt-<version> release here). On a stock kernel the offload kmod loads and offloads nothing. From the feed the images carry: \`apk update && apk add kmod-octeon-offload=<kernel>-r$N\`. Or the file: \`apk add --allow-untrusted kmod-octeon-offload-<kernel>-r$N.apk\`.
 
           Built from $(git rev-parse --short HEAD)."
-            gh release create "$tag" new/*.apk --target "$GITHUB_SHA" --latest=false \
+            gh release create "$tag" new/* --target "$GITHUB_SHA" --latest=false \
               --title "kmod-octeon-offload r$N" --notes "$notes"
           fi
+
+      # Each OpenWrt release's images: the newest kmods, replacing the ones there
+      - name: Images in openwrt-<version>
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for d in art/kmods-*; do
+            r=${d#art/kmods-}
+            [ -s "$d/images/sha256sums" ] || { echo "openwrt-$r: no images"; continue; }
+            gh release upload "openwrt-$r" "$d"/images/* --clobber
+            for a in $(gh release view "openwrt-$r" --json assets -q '.assets[].name'); do
+              case "$a" in *-sysupgrade.tar|*-offload-r*.manifest) ;; *) continue ;; esac
+              [ -e "$d/images/$a" ] || gh release delete-asset "openwrt-$r" "$a" -y
+            done
+          done
 
       - name: Site
         run: |
