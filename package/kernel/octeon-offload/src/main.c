@@ -61,6 +61,7 @@
 #include <asm/octeon/cvmx-pip-defs.h>
 #include <asm/octeon/cvmx-wqe.h>
 #include <asm/octeon/octeon-ethernet-offload.h>
+#include "pooldbg.h"
 
 static unsigned int max_flows = 16384;
 module_param(max_flows, uint, 0644);
@@ -505,9 +506,22 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 	const u8 *end = skb_tail_pointer(skb);
 	bool pppoe_in = false;
 	u64 addr;
+	void *dbg_start = NULL;
 	int err;
 
 	st->rx_seen++;
+	/* Diagnostic build: is the pool skb intact? (pooldbg.c) */
+	if (work->word2.s.bufs == 1 && oo_dbg_rx_enabled()) {
+		enum oo_dbg_result r;
+
+		dbg_start = oo_dbg_buf_start(work->packet_ptr.u64);
+		r = oo_dbg_check(dbg_start, skb);
+		if (unlikely(r != OO_DBG_OK)) {
+			oo_dbg_report(OO_DBG_RX, r, dev->name, dbg_start, skb,
+				      work, 0);
+			return CVM_OCT_RX_PASS;
+		}
+	}
 	if (!atomic_read(&oo_nflows))
 		return CVM_OCT_RX_PASS;
 
@@ -717,6 +731,12 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 	atomic64_add(len, &flow->bytes);
 	if (READ_ONCE(flow->lastused) != jiffies)
 		WRITE_ONCE(flow->lastused, jiffies);
+
+	/* Diagnostic build: PKO must free the buffer the packet came in */
+	if (dbg_start &&
+	    unlikely(oo_dbg_buf_start(work->packet_ptr.u64) != dbg_start))
+		oo_dbg_report(OO_DBG_TX, OO_DBG_TXFREE, out->name, dbg_start,
+			      skb, work, work->packet_ptr.u64);
 
 	/* Frees the work and its buffers if it can't send them */
 	err = oo_drv.xmit(out, work, 0, l3_offset);
@@ -1653,6 +1673,8 @@ static int oo_proc_show(struct seq_file *m, void *v)
 	for (i = OO_OK + 1; i < OO_R_MAX; i++)
 		seq_printf(m, "refused_%s %lld\n", oo_refusal_names[i],
 			   atomic64_read(&oo_refused_by[i]));
+	if (oo_active)
+		oo_dbg_show(m);
 	return 0;
 }
 
@@ -1693,6 +1715,8 @@ static int __init oo_init(void)
 		goto err_indr;
 
 	oo_active = true;
+	if (oo_dbg_init())
+		pr_warn("POOLDBG: no memory for the pool audit\n");
 	pr_info("loaded\n");
 	return 0;
 
@@ -1715,6 +1739,7 @@ err_driver:
 static void __exit oo_exit(void)
 {
 	if (oo_active) {
+		oo_dbg_exit();
 		/* No receive callback runs after this */
 		oo_drv.unreg(&oo_ops);
 		flow_indr_dev_unregister(oo_indr_setup, NULL, oo_block_release);
