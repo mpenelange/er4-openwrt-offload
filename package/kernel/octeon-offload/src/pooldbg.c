@@ -35,11 +35,11 @@
 #include <asm/octeon/cvmx-wqe.h>
 #include "pooldbg.h"
 
-static bool pool_check = true;
+static bool pool_check;
 module_param(pool_check, bool, 0644);
 MODULE_PARM_DESC(pool_check, "Check the pool skb of every received and forwarded packet");
 
-static unsigned int pool_audit_ms = 1000;
+static unsigned int pool_audit_ms;
 module_param(pool_audit_ms, uint, 0644);
 MODULE_PARM_DESC(pool_audit_ms, "Drain and check the packet pool this often (0: never)");
 
@@ -275,7 +275,8 @@ int oo_dbg_init(void)
 		return -ENOMEM;
 	INIT_DELAYED_WORK(&oo_dbg_work, oo_dbg_audit);
 	schedule_delayed_work(&oo_dbg_work, msecs_to_jiffies(5000));
-	pr_info("POOLDBG: pool ownership checks on (pool_check, pool_audit_ms)\n");
+	if (READ_ONCE(pool_check) || READ_ONCE(pool_audit_ms))
+		pr_info("POOLDBG: pool ownership checks on (pool_check, pool_audit_ms)\n");
 	return 0;
 }
 

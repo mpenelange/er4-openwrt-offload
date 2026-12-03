@@ -159,7 +159,7 @@ kmod, and once with one group and the kmod, but never with the official kernel. 
 understood yet.
 
 PIP doesn't look inside PPPoE, so with several groups all of one session's packets land on one
-core. `options octeon-offload pppoe_rx_spread=1` (in `/etc/modules.d/`; it only takes effect when
+core. `options octeon-offload pppoe_rx_spread=1` (in `/etc/modules.conf`; it only takes effect when
 the module loads) makes each port that forwards PPPoE tag non-IP packets by the session ID and the
 inner IPv4 addresses and ports (or 12 bytes of the IPv6 source address). It is off by default; the
 module puts the PIP settings back when it unloads.
@@ -188,7 +188,7 @@ receive side; sending is `esp_fastpath_out`, below.
 
 ```sh
 echo 1 > /sys/module/octeon_offload/parameters/esp_fastpath   # 0 turns it off again
-# or at load time: options octeon-offload esp_fastpath=1   (in /etc/modules.d/)
+# or at load time: options octeon-offload esp_fastpath=1   (in /etc/modules.conf)
 ```
 
 It can be switched at any time. The xfrm interface has to be one of the flowtable's devices (fw4
@@ -341,5 +341,24 @@ Not the same as the stack:
 kernel log says how many flowtables a device is bound to after each bind and unbind: when fw4
 reloads, nftables binds the new flowtable before it unbinds the old one, so "unbound" is the
 last message, with "still bound to 1".
+
+## Diagnostics
+
+Two checks look for a receive buffer owned by the packet pool and the kernel at once, which is
+the suspected cause of rare BUG()s in `eth_type_trans()` and transmit stalls under heavy forwarding:
+
+- The kernel patch checks each parked pool skb before the receive path uses it. A bad one is
+  logged (`RXGUARD`, first 20 only) and dropped, and counted in
+  `/sys/module/octeon_ethernet/parameters/rx_bad_skb`. This check is always on.
+- `kmod-octeon-offload` has two more parameters, both off by default: `pool_check=1` checks
+  the pool skb of every received and forwarded packet, and `pool_audit_ms=<ms>` drains and checks
+  the whole pool that often. While the pool is drained, input is dropped. Findings show up as
+  `POOLDBG` lines in the kernel log and as `pooldbg_*` in `/proc/octeon_offload`.
+
+```sh
+echo 1 > /sys/module/octeon_offload/parameters/pool_check
+echo 1000 > /sys/module/octeon_offload/parameters/pool_audit_ms
+# or at load time: options octeon-offload pool_check=1 pool_audit_ms=1000   (in /etc/modules.conf)
+```
 
 GPL-2.0.
