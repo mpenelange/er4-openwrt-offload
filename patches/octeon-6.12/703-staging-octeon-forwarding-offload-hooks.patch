@@ -179,7 +179,65 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  			}
 --- a/drivers/staging/octeon/ethernet-rx.c
 +++ b/drivers/staging/octeon/ethernet-rx.c
-@@ -216,6 +216,7 @@ static int cvm_oct_poll(struct oct_rx_gr
+@@ -174,6 +174,57 @@ static void copy_segments_to_skb(struct
+ 	}
+ }
+ 
++/*
++ * Guard: the skb that cvm_oct_fill_hw_skbuff() parked in front of a pool
++ * buffer should be untouched when the buffer comes back holding a packet.
++ * If it isn't, something else has written to or owns that memory. Log what
++ * was found and drop the packet, leaking its buffer (the pool is refilled
++ * with a new one), instead of handing a corrupt skb to eth_type_trans(),
++ * which BUG()s on it. rx_bad_skb counts these.
++ */
++static unsigned long cvm_oct_rx_bad_skb;
++module_param_named(rx_bad_skb, cvm_oct_rx_bad_skb, ulong, 0444);
++MODULE_PARM_DESC(rx_bad_skb, "Packets dropped because the skb parked with their buffer was corrupt");
++
++static noinline bool cvm_oct_rx_skb_bad(struct cvmx_wqe *work,
++					struct sk_buff *skb)
++{
++	u8 *start = cvm_oct_get_buffer_ptr(work->packet_ptr);
++	bool skb_ok = virt_addr_valid(skb);
++	const char *why;
++
++	if (!skb_ok)
++		why = "skb pointer";
++	else if (skb->data_len)
++		why = "data_len";
++	else if (start < skb->head || start > skb->head + 512)
++		why = "head";
++	else if (refcount_read(&skb->users) != 1)
++		why = "users";
++	else if (skb->cloned)
++		why = "cloned";
++	else
++		return false;
++
++	cvm_oct_rx_bad_skb++;
++	if (cvm_oct_rx_bad_skb <= 20) {
++		pr_err("RXGUARD %lu: bad %s: skb %px buffer %px packet_ptr %016llx word0 %016llx word1 %016llx word2 %016llx\n",
++		       cvm_oct_rx_bad_skb, why, skb, start,
++		       (unsigned long long)work->packet_ptr.u64,
++		       (unsigned long long)work->word0.u64,
++		       (unsigned long long)work->word1.u64,
++		       (unsigned long long)work->word2.u64);
++		print_hex_dump(KERN_ERR, "RXGUARD buffer-64: ",
++			       DUMP_PREFIX_OFFSET, 32, 8, start - 64, 192,
++			       false);
++		if (skb_ok)
++			print_hex_dump(KERN_ERR, "RXGUARD skb: ",
++				       DUMP_PREFIX_OFFSET, 32, 8, skb,
++				       sizeof(*skb), false);
++	}
++	return true;
++}
++
+ static int cvm_oct_poll(struct oct_rx_group *rx_group, int budget)
+ {
+ 	const int	coreid = cvmx_get_core_num();
+@@ -216,6 +267,7 @@ static int cvm_oct_poll(struct oct_rx_gr
  		int skb_in_hw;
  		struct cvmx_wqe *work;
  		int port;
@@ -187,7 +245,21 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  
  		if (USE_ASYNC_IOBDMA && did_work_request)
  			work = cvmx_pow_work_response_async(CVMX_SCR_SCRATCH);
-@@ -344,7 +345,12 @@ static int cvm_oct_poll(struct oct_rx_gr
+@@ -278,6 +330,13 @@ static int cvm_oct_poll(struct oct_rx_gr
+ 		 * buffer.
+ 		 */
+ 		if (likely(skb_in_hw)) {
++			if (unlikely(cvm_oct_rx_skb_bad(work, skb))) {
++				/* Leak the buffer; the pool gets a new one */
++				cvmx_fau_atomic_add32(FAU_NUM_PACKET_BUFFERS_TO_FREE,
++						      1);
++				cvmx_fpa_free(work, CVMX_FPA_WQE_POOL, 1);
++				continue;
++			}
+ 			skb->data = skb->head + work->packet_ptr.s.addr -
+ 				cvmx_ptr_to_phys(skb->head);
+ 			prefetch(skb->data);
+@@ -344,7 +403,12 @@ static int cvm_oct_poll(struct oct_rx_gr
  					dev->stats.rx_packets++;
  					dev->stats.rx_bytes += skb->len;
  				}
@@ -201,7 +273,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  			} else {
  				/*
  				 * Drop any packet received for a device that
-@@ -362,6 +368,9 @@ static int cvm_oct_poll(struct oct_rx_gr
+@@ -362,6 +426,9 @@ static int cvm_oct_poll(struct oct_rx_gr
  					   port);
  			dev_kfree_skb_irq(skb);
  		}
