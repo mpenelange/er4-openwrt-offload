@@ -20,6 +20,11 @@
  * Refused, so they stay in the software flowtable: stacked VLANs, tunnels,
  * IPv6 NAT, flows out of other devices, other bond modes.
  *
+ * With esp_fastpath=1, received IPsec ESP for this router's tunnel mode SAs
+ * is decrypted here too, and flows that come out of the tunnel (received on
+ * an xfrm interface, as nf_flowtable sees them) are forwarded as above. See
+ * esp.c.
+ *
  * Safe on several cores at once (octeon_ethernet.receive_group_order): the
  * counters are per CPU or atomic, flows are looked up under RCU, and the
  * driver sends under the same per-queue lock as its own xmit.
@@ -61,6 +66,7 @@
 #include <asm/octeon/cvmx-pip-defs.h>
 #include <asm/octeon/cvmx-wqe.h>
 #include <asm/octeon/octeon-ethernet-offload.h>
+#include "esp.h"
 #include "pooldbg.h"
 
 static unsigned int max_flows = 16384;
@@ -149,6 +155,7 @@ enum oo_refusal {
 	OO_R_PPPOE,		/* PPPoE we don't handle: two sessions, tag inside */
 	OO_R_COOKIE,		/* the cookie isn't the tuple the rule was built from */
 	OO_R_BOND,		/* out of a bond we can't follow: mode, policy, slaves */
+	OO_R_ESP_OFF,		/* received on an xfrm interface, without esp_fastpath */
 	OO_R_MAX
 };
 
@@ -169,6 +176,7 @@ static const char * const oo_refusal_names[OO_R_MAX] = {
 	[OO_R_PPPOE] = "pppoe",
 	[OO_R_COOKIE] = "cookie",
 	[OO_R_BOND] = "bond",
+	[OO_R_ESP_OFF] = "esp_off",
 };
 
 static atomic64_t oo_refused_by[OO_R_MAX];
@@ -498,13 +506,20 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 {
 	struct oo_pcpu_stats *st = this_cpu_ptr(&oo_pcpu);
 	struct oo_key key = {};
+	struct oo_esp_pkt esp = {};
 	struct oo_flow *flow;
 	struct net_device *out;
 	unsigned int len, mtu, max = ~0U, l3_offset = 0, encap;
 	__be16 *ports, proto = skb->protocol;
-	u8 *l3 = skb->data, *l4, *mac, *new_mac, *p;
+	/* The frame as received: oo_esp_rx() moves the skb's headers */
+	u8 *l3 = skb->data, *l4, *mac = skb_mac_header(skb), *new_mac, *p;
 	const u8 *end = skb_tail_pointer(skb);
-	bool pppoe_in = false;
+	/*
+	 * unchecked: PIP didn't parse this IP packet (it is inside PPPoE or
+	 * came out of ESP), so its headers are checked here (oo_ip_ok()) and
+	 * its L4 checksum is neither known good nor PKO's to fill in.
+	 */
+	bool pppoe_in = false, unchecked = false, esp_try;
 	u64 addr;
 	void *dbg_start = NULL;
 	int err;
@@ -522,7 +537,8 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 			return CVM_OCT_RX_PASS;
 		}
 	}
-	if (!atomic_read(&oo_nflows))
+	esp_try = oo_esp_enabled();
+	if (!atomic_read(&oo_nflows) && !esp_try)
 		return CVM_OCT_RX_PASS;
 
 	/*
@@ -574,13 +590,20 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 			return CVM_OCT_RX_PASS;
 		}
 		pppoe_in = true;
+		unchecked = true;
+		esp_try = false;	/* not ESP inside PPPoE */
 	}
 
+	/*
+	 * Twice for a packet oo_esp_rx() decrypts: from here on, a packet
+	 * not forwarded leaves through the "pass" label.
+	 */
+again:
 	if (proto == htons(ETH_P_IP)) {
 		struct iphdr *iph = (struct iphdr *)l3;
 
 		if (iph->ihl != 5 || iph->ttl <= 1 || ip_is_fragment(iph))
-			return CVM_OCT_RX_PASS;
+			goto pass;
 		key.l3 = 4;
 		key.proto = iph->protocol;
 		key.src[0] = iph->saddr;
@@ -591,7 +614,7 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 		struct ipv6hdr *ip6h = (struct ipv6hdr *)l3;
 
 		if (ip6h->hop_limit <= 1)
-			return CVM_OCT_RX_PASS;
+			goto pass;
 		key.l3 = 6;
 		key.proto = ip6h->nexthdr;	/* no extension headers */
 		memcpy(key.src, &ip6h->saddr, sizeof(key.src));
@@ -599,7 +622,7 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 		len = ntohs(ip6h->payload_len) + sizeof(*ip6h);
 		l4 = (u8 *)(ip6h + 1);
 	} else {
-		return CVM_OCT_RX_PASS;
+		goto pass;
 	}
 
 	ports = (__be16 *)l4;
@@ -608,12 +631,12 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 		/* Connection tracking sees connections start and end */
 		if (((struct tcphdr *)l4)->syn || ((struct tcphdr *)l4)->fin ||
 		    ((struct tcphdr *)l4)->rst)
-			return CVM_OCT_RX_PASS;
+			goto pass;
 		fallthrough;
 	case IPPROTO_UDP:
 		/* PIP checked the L4 checksum only if it saw TCP/UDP */
-		if (!pppoe_in && !work->word2.s.tcp_or_udp)
-			return CVM_OCT_RX_PASS;
+		if (!unchecked && !work->word2.s.tcp_or_udp)
+			goto pass;
 		key.sport = ports[0];
 		key.dport = ports[1];
 		break;
@@ -625,17 +648,54 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 		 * with its 4-byte header there.
 		 */
 		if (len < (l4 - l3) + 4 || (get_unaligned_be16(l4) & 7))
-			return CVM_OCT_RX_PASS;
+			goto pass;
+		break;
+	case IPPROTO_ESP:
+		/* Never a flow (ports 0): only looked up to end up below */
+		if (!esp_try || key.l3 != 4)
+			goto pass;
 		break;
 	default:
-		return CVM_OCT_RX_PASS;
+		goto pass;
 	}
 
 	/* The driver calls us under rcu_read_lock() */
 	flow = rhashtable_lookup(&oo_flows, &key, oo_flow_params);
 	if (!flow) {
+		/*
+		 * ESP for this router, perhaps: only now, as a flow (UDP port
+		 * 4500 forwarded to a host behind it) means it isn't.
+		 */
+		if (esp_try && key.l3 == 4 &&
+		    (key.proto == IPPROTO_ESP ||
+		     (key.proto == IPPROTO_UDP &&
+		      key.dport == htons(OO_ESP_NATT_PORT)))) {
+			esp_try = false;
+			switch (oo_esp_rx(dev, skb, (struct iphdr *)l3, end,
+					  &esp)) {
+			case OO_ESP_PUNT:
+				break;
+			case OO_ESP_DROPPED:
+				return CVM_OCT_RX_TAKEN_SKB;
+			case OO_ESP_INNER:
+				/*
+				 * Decrypted: the inner packet, as received on
+				 * the SA's xfrm interface. It can't go back to
+				 * the stack as it came any more.
+				 */
+				l3 = esp.l3;
+				max = esp.len;
+				if (!esp.v4_ok || !oo_ip_ok(l3, 4, max))
+					goto pass;
+				memset(&key, 0, sizeof(key));
+				key.iif = esp.dev->ifindex;
+				proto = htons(ETH_P_IP);
+				unchecked = true;
+				goto again;
+			}
+		}
 		st->misses++;
-		return CVM_OCT_RX_PASS;
+		goto pass;
 	}
 	/*
 	 * Too big for the way out: the stack fragments or sends the ICMP.
@@ -647,7 +707,7 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 		out = oo_bond_slave(flow);
 		if (unlikely(!out)) {
 			st->bypassed++;
-			return CVM_OCT_RX_PASS;
+			goto pass;
 		}
 	}
 	mtu = READ_ONCE(flow->out->mtu) - (flow->out_pppoe ? PPPOE_SES_HLEN : 0);
@@ -655,7 +715,7 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 		mtu = flow->mtu;
 	if (unlikely(len > mtu)) {
 		st->bypassed++;
-		return CVM_OCT_RX_PASS;
+		goto pass;
 	}
 
 	/*
@@ -666,15 +726,21 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 	 */
 	encap = (flow->out_vlan ? VLAN_HLEN : 0) +
 		(flow->out_pppoe ? PPPOE_SES_HLEN : 0);
-	mac = skb_mac_header(skb);
 	new_mac = l3 - ETH_HLEN - encap;
 	addr = work->packet_ptr.s.addr + (new_mac - mac);
 	/* back counts the 128-byte lines from addr to the buffer's start */
 	if (unlikely((addr >> 7) <
 		     (work->packet_ptr.s.addr >> 7) - work->packet_ptr.s.back)) {
 		st->bypassed++;
-		return CVM_OCT_RX_PASS;
+		goto pass;
 	}
+	/*
+	 * Out of an IPsec tunnel: only what its policy lets through. Last
+	 * before the packet is rewritten: refused, it is dropped; allowed, it
+	 * is no longer the stack's to have.
+	 */
+	if (esp.x && !oo_esp_forward_ok(skb, &esp))
+		return CVM_OCT_RX_TAKEN_SKB;
 	/* Built back to front from the IP header: [PPPoE], type, [tag], MACs */
 	p = l3;
 	if (flow->out_pppoe) {
@@ -699,13 +765,27 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 		work->packet_ptr.s.addr = addr;
 		work->word1.len -= new_mac - mac;
 	}
+	if (esp.dev) {
+		/*
+		 * The frame ends with the inner packet, not with the ESP
+		 * trailer and ICV behind it. They are still there, and more
+		 * of the buffer behind them, to pad a short frame over.
+		 */
+		unsigned int flen = (l3 - new_mac) + len;
+
+		if (flen < ETH_ZLEN) {
+			memset(new_mac + flen, 0, ETH_ZLEN - flen);
+			flen = ETH_ZLEN;
+		}
+		work->word1.len = flen;
+	}
 
 	if (key.l3 == 4) {
 		struct iphdr *iph = (struct iphdr *)l3;
 
 		iph->ttl--;
 		if (flow->nat) {
-			if (pppoe_in) {
+			if (unchecked) {
 				/* PIP didn't check it, so don't recompute it */
 				oo_nat_l4_csum(flow, l4, iph->saddr, iph->daddr,
 					       ports[0], ports[1]);
@@ -745,6 +825,12 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 	else
 		st->hits++;
 	return CVM_OCT_RX_TAKEN_WORK;
+
+pass:
+	/* Decrypted: the skb is the inner packet, from the xfrm interface */
+	if (esp.x)
+		oo_esp_to_stack(skb, &esp);
+	return CVM_OCT_RX_PASS;
 }
 
 static const struct cvm_oct_offload_ops oo_ops = {
@@ -1252,6 +1338,12 @@ static int oo_flow_add(struct oo_block_priv *priv, struct flow_cls_offload *f)
 	}
 
 	atomic64_inc(&oo_offered);
+	/*
+	 * Out of an IPsec tunnel: its packets only get here decrypted by
+	 * oo_esp_rx(). Offered again once that is on (see oo_reoffered).
+	 */
+	if (oo_esp_is_xfrmi(priv->dev) && !oo_esp_enabled())
+		return oo_flow_refuse(OO_R_ESP_OFF, -EOPNOTSUPP);
 	if (atomic_read(&oo_nflows) >= READ_ONCE(max_flows))
 		return oo_flow_refuse(OO_R_FULL, -ENOSPC);
 
@@ -1568,9 +1660,11 @@ static int oo_indr_setup(struct net_device *dev, struct Qdisc *sch,
 	/*
 	 * A bond too (its slaves' packets are matched on it, see oo_rx()):
 	 * fw4 puts it in the flowtable itself, and refusing it would make the
-	 * flowtable's hardware offload fail on every port.
+	 * flowtable's hardware offload fail on every port. And an xfrm
+	 * interface, for the flows out of its tunnels (oo_esp_rx()).
 	 */
-	if (!dev || (!oo_drv.is_port(dev) && !netif_is_bond_master(dev)))
+	if (!dev || (!oo_drv.is_port(dev) && !netif_is_bond_master(dev) &&
+		     !oo_esp_is_xfrmi(dev)))
 		return -EOPNOTSUPP;
 	if (type != TC_SETUP_FT)
 		return -EOPNOTSUPP;
@@ -1589,6 +1683,7 @@ static int oo_netdev_event(struct notifier_block *nb, unsigned long event,
 	struct netdev_notifier_changeupper_info *cu = ptr;
 	struct net_device *master;
 
+	oo_esp_netdev_event(event, dev);
 	switch (event) {
 	case NETDEV_CHANGEUPPER:
 		/* A port joins or leaves a bond */
@@ -1610,7 +1705,8 @@ static int oo_netdev_event(struct notifier_block *nb, unsigned long event,
 	case NETDEV_CHANGEADDR:
 	case NETDEV_CHANGEMTU:
 	case NETDEV_UNREGISTER:
-		if (oo_drv.is_port(dev) || netif_is_bond_master(dev))
+		if (oo_drv.is_port(dev) || netif_is_bond_master(dev) ||
+		    oo_esp_is_xfrmi(dev))
 			oo_flows_purge_port(dev, 0);
 		else if (is_vlan_dev(dev) &&
 			 (oo_drv.is_port(vlan_dev_priv(dev)->real_dev) ||
@@ -1673,8 +1769,10 @@ static int oo_proc_show(struct seq_file *m, void *v)
 	for (i = OO_OK + 1; i < OO_R_MAX; i++)
 		seq_printf(m, "refused_%s %lld\n", oo_refusal_names[i],
 			   atomic64_read(&oo_refused_by[i]));
-	if (oo_active)
+	if (oo_active) {
+		oo_esp_show(m);
 		oo_dbg_show(m);
+	}
 	return 0;
 }
 
@@ -1700,9 +1798,12 @@ static int __init oo_init(void)
 	if (err)
 		goto err_flows;
 
-	err = register_netdevice_notifier(&oo_netdev_nb);
+	err = oo_esp_init();
 	if (err)
 		goto err_cookies;
+	err = register_netdevice_notifier(&oo_netdev_nb);
+	if (err)
+		goto err_esp;
 
 	err = flow_indr_dev_register(oo_indr_setup, NULL);
 	if (err)
@@ -1726,6 +1827,9 @@ err_indr:
 	flow_indr_dev_unregister(oo_indr_setup, NULL, oo_block_release);
 err_notifier:
 	unregister_netdevice_notifier(&oo_netdev_nb);
+err_esp:
+	rcu_barrier();	/* kfree_rcu() of the notifier's xfrm interfaces */
+	oo_esp_exit();
 err_cookies:
 	rhashtable_destroy(&oo_cookies);
 err_flows:
@@ -1748,6 +1852,7 @@ static void __exit oo_exit(void)
 		rhashtable_destroy(&oo_flows);
 		rhashtable_free_and_destroy(&oo_cookies, oo_flow_free, NULL);
 		rcu_barrier();	/* kfree_rcu() of flows removed before */
+		oo_esp_exit();
 		if (pppoe_rx_spread)
 			oo_pip_restore();
 		oo_put_driver();

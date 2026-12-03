@@ -177,4 +177,84 @@ skips the crypto self-tests (`CRYPTO_MANAGER_DISABLE_TESTS=y`), so
 and comparisons with the generic drivers, plus an ESP loopback. Details are in
 `package/kernel/octeon-crypto-aes/files/README`.
 
+### ESP receive fast path (experimental, off by default)
+
+With `esp_fastpath=1`, `kmod-octeon-offload` decrypts received tunnel mode ESP itself, in the
+driver's receive path, instead of sending it up the stack (outer `ip_rcv`, conntrack, the UDP
+socket, `xfrm_input`, a gro_cell, then the inner packet's forwarding). The inner packet then takes
+the forwarding offload as a packet received on the SA's xfrm interface: out through PKO if
+nf_flowtable offloaded its flow, to the stack as a packet from that interface if not. Only the
+receive side; sending still goes through the stack.
+
+```sh
+echo 1 > /sys/module/octeon_offload/parameters/esp_fastpath   # 0 turns it off again
+# or at load time: options octeon-offload esp_fastpath=1   (in /etc/modules.d/)
+```
+
+It can be switched at any time. The xfrm interface has to be one of the flowtable's devices (fw4
+puts a zone's devices there), as for the software flowtable. While it is off, flows received on
+an xfrm interface are refused (`refused_esp_off`) and nothing else changes.
+
+What is handled: IPv4 ESP in UDP to port 4500 (NAT traversal) or plain ESP, to an address of the
+router, in one buffer and unfragmented, for an SA that is valid, inbound, IPv4 tunnel mode,
+`rfc4106(gcm(aes))` with a 16 byte ICV on a synchronous transform (the SA's own, so COP2 AES with
+`kmod-octeon-crypto-aes`), without ESN and with a replay window of at most 32, and bound by its
+`if_id` to an xfrm interface that is up, in the same network namespace and not in a VRF.
+Everything else goes to the stack untouched, and every such decision is made before the packet is
+decrypted (decryption is in place). One `esp_punt_*` counter each in `/proc/octeon_offload`:
+
+| counter | left to the stack because |
+| --- | --- |
+| `not_esp` | IKE (four zero bytes), a NAT keepalive, or too short or inconsistent lengths |
+| `not_local` | the destination isn't an address of this router |
+| `no_state` | no SA with this SPI and destination |
+| `state` | the SA isn't valid (larval, expired, deleted), or is an outbound one |
+| `mode` | not IPv4 tunnel mode |
+| `encap` | UDP encapsulation doesn't match the SA's, or the peer's address or port changed (the stack tells strongSwan) |
+| `algo` | not AES-GCM with a 16 byte ICV |
+| `async` | the SA's transform is asynchronous |
+| `reqsize` | its request doesn't fit the per-CPU one (2048 bytes of context) |
+| `replay_mode` | ESN, or a replay window over 32 packets |
+| `flags` | the SA has a mark, an output mark, DSCP copying, device offload or a security context |
+| `aevent` | something listens for xfrm replay events |
+| `no_dev` | no usable xfrm interface for the SA's `if_id` |
+| `nopolicy` | the xfrm interface has `disable_policy` set |
+| `expired` | the SA's hard lifetime ran out with this packet |
+
+The SA is looked up for every packet (`xfrm_state_lookup`), and the rest follows `xfrm_input()`
+and `esp_input()` step by step on that state: replay check and lifetime under the state's lock,
+decryption without it, then the replay check again, the window, and the byte, packet and
+last-used counts. So `ip -s xfrm state`, lifetimes and rekeying work as before, and the stack
+may handle other packets of the same SA at the same time. After decryption a packet is accepted
+or dropped, never handed back encrypted: `esp_replay`, `esp_auth_fail` (ICV), `esp_crypto_err`,
+`esp_bad_trailer` (padding longer than the payload, or a next header that is neither IPv4 nor
+IPv6), `esp_dummy` (next header 59), `esp_nomem`. Drops count as `rx_errors` on the xfrm
+interface, as with the stack.
+
+Policy: a decrypted packet that goes to the stack (`esp_to_stack`: no offloaded flow, TCP
+SYN/FIN/RST, IP options, fragments, too big for the way out, IPv6 inside, or an inner header that
+doesn't check out, `esp_inner_bad`) carries its SA in a secpath as from `xfrm_input()`, and the
+stack applies its inbound or forward policy as always. A packet the offload forwards
+(`esp_offloaded`) never gets there, so the stack's forward policy check (`__xfrm_policy_check()`,
+what `ip_forward()` calls) runs on it before it is rewritten: the forward policy for the
+interface's `if_id` must match the inner addresses and name this SA (its template: SPI, reqid,
+mode, tunnel addresses), and the SA's own selector must match. For a road warrior that is "the
+inner source address is the virtual IP this client was given". A packet it refuses is dropped
+(`esp_policy_drop`). The software flowtable does less: it forwards a flow's packets from the xfrm
+interface without any policy check.
+
+Not the same as the stack:
+
+- The outer packet doesn't pass netfilter, so a rule that drops ESP or UDP 4500 from some source
+  isn't applied to packets of an established SA, and the outer connection's conntrack entry is
+  only refreshed by what the router sends. Nor does it need the UDP socket strongSwan holds.
+- The policy check sees no output interface, so a policy whose selector names one is matched as
+  if the packet had none.
+- Packets for the stack arrive one by one, without the GRO merging of xfrm's gro_cell.
+- ingress hooks (tc, nftables netdev chains) on the xfrm interface don't see offloaded packets,
+  as on the ports.
+- xfrm's MIB counters (`/proc/net/xfrm_stat`, not built here) aren't kept; the SA's own
+  (`replay`, `replay-window`, `integrity-failed`) are.
+- Decryption runs on the core that receives (CPU0 with one receive group), not on an RPS core.
+
 GPL-2.0.
