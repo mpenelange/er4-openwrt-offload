@@ -285,7 +285,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  		 * packet buffer.
 --- a/drivers/staging/octeon/ethernet-tx.c
 +++ b/drivers/staging/octeon/ethernet-tx.c
-@@ -714,3 +714,82 @@ void cvm_oct_tx_shutdown(void)
+@@ -714,3 +714,88 @@ void cvm_oct_tx_shutdown(void)
  
  	tasklet_kill(&cvm_oct_tx_cleanup_tasklet);
  }
@@ -328,7 +328,13 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 +	hw_buffer.u64 = 0;
 +	hw_buffer.s.addr = work->packet_ptr.s.addr;
 +	hw_buffer.s.pool = CVMX_FPA_PACKET_POOL;
-+	hw_buffer.s.size = CVMX_FPA_PACKET_POOL_SIZE;
++	/*
++	 * The segment's own length, as cvm_oct_xmit() gives it: PKO issues
++	 * don't-write-backs over the buffer it frees, and the pool size counted
++	 * from the packet start (not the buffer start) ran past the buffer's
++	 * end into the skb_shared_info behind it, discarding its dirty lines.
++	 */
++	hw_buffer.s.size = work->word1.len;
 +	hw_buffer.s.back = work->packet_ptr.s.back;
 +
 +	pko_command.u64 = 0;
