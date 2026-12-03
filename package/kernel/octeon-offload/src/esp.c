@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * IPsec ESP receive fast path: tunnel mode decapsulation in the Octeon
- * receive path (module parameter esp_fastpath, off by default).
+ * IPsec ESP fast path: tunnel mode decapsulation in the Octeon receive path
+ * (module parameter esp_fastpath, off by default), and encapsulation of
+ * packets the forwarding offload sends into a tunnel (esp_fastpath_out, off
+ * by default; the second half of this file).
  *
  * An ESP packet for one of this router's SAs normally goes up the stack as a
  * UDP packet to a local socket (ip_rcv, conntrack, the firewall's input
@@ -51,10 +53,15 @@
 #include <linux/slab.h>
 #include <linux/udp.h>
 #include <linux/unaligned.h>
+#include <net/arp.h>
+#include <net/dst.h>
 #include <net/esp.h>
+#include <net/flow.h>
 #include <net/inet_ecn.h>
 #include <net/ip.h>
 #include <net/l3mdev.h>
+#include <net/neighbour.h>
+#include <net/route.h>
 #include <net/rtnetlink.h>
 #include <net/xfrm.h>
 #include "esp.h"
@@ -63,8 +70,15 @@ bool oo_esp_fastpath;
 module_param_named(esp_fastpath, oo_esp_fastpath, bool, 0644);
 MODULE_PARM_DESC(esp_fastpath, "Decrypt received tunnel mode ESP (AES-GCM) in the receive path");
 
+bool oo_esp_fastpath_out;
+module_param_named(esp_fastpath_out, oo_esp_fastpath_out, bool, 0644);
+MODULE_PARM_DESC(esp_fastpath_out, "Encrypt forwarded packets into tunnel mode ESP (AES-GCM, in UDP) in the receive path");
+
 #define OO_ESP_IVLEN	8	/* seqiv's, after the ESP header */
 #define OO_ESP_ICVLEN	16
+/* What tunnel mode ESP in UDP puts in front of a packet: outer IPv4, UDP, ESP, IV */
+#define OO_ESP_OUT_HLEN	(sizeof(struct iphdr) + sizeof(struct udphdr) + \
+			 sizeof(struct ip_esp_hdr) + OO_ESP_IVLEN)
 
 /* --- counters, in /proc/octeon_offload --- */
 
@@ -98,6 +112,33 @@ enum oo_esp_stat {
 	OO_ESP_DUMMY,		/* next header 59: traffic flow padding */
 	OO_ESP_NOMEM,
 	OO_ESP_POLICY,		/* refused by the forward policy check */
+
+	/* Sent into a tunnel: encrypted here */
+	OO_ESP_OUT_FAST,
+	/* Left to the stack, untouched */
+	OO_ESP_OUT_P_OFF,	/* esp_fastpath_out is off (the flow is from before) */
+	OO_ESP_OUT_P_RT_STALE,	/* the flow's route to the xfrm interface is stale */
+	OO_ESP_OUT_P_NO_BUNDLE,	/* no policy, no SA yet, or blocked: whatever the lookup says */
+	OO_ESP_OUT_P_DEV,	/* the xfrm interface, or the SA's if_id, isn't plain */
+	OO_ESP_OUT_P_STATE,	/* SA not valid, or not an outbound one */
+	OO_ESP_OUT_P_MODE,	/* not one IPv4 tunnel mode SA */
+	OO_ESP_OUT_P_ENCAP,	/* not ESP in UDP */
+	OO_ESP_OUT_P_ALGO,	/* as for receive; these three stay in this order */
+	OO_ESP_OUT_P_ASYNC,
+	OO_ESP_OUT_P_REQSIZE,
+	OO_ESP_OUT_P_REPLAY_MODE,	/* ESN */
+	OO_ESP_OUT_P_FLAGS,	/* marks, padding (TFC), device offload */
+	OO_ESP_OUT_P_AEVENT,	/* someone listens for replay events */
+	OO_ESP_OUT_P_ROUTE,	/* the outer packet doesn't leave straight through an Octeon port */
+	OO_ESP_OUT_P_NEIGH,	/* its next hop's MAC address isn't known */
+	OO_ESP_OUT_P_ROOM,	/* no room in the buffer for the headers or the trailer */
+	OO_ESP_OUT_P_EXPIRED,	/* lifetime over */
+	OO_ESP_OUT_P_SEQ,	/* sequence numbers about to run out */
+	OO_ESP_OUT_MTU,		/* too big for the tunnel or the way out */
+	OO_ESP_OUT_NOMEM,
+	/* Dropped */
+	OO_ESP_OUT_CRYPTO_ERR,
+	OO_ESP_OUT_TX_ERR,	/* PKO refused it */
 	OO_ESP_STAT_MAX
 };
 
@@ -129,6 +170,29 @@ static const char * const oo_esp_stat_names[OO_ESP_STAT_MAX] = {
 	[OO_ESP_DUMMY] = "dummy",
 	[OO_ESP_NOMEM] = "nomem",
 	[OO_ESP_POLICY] = "policy_drop",
+	[OO_ESP_OUT_FAST] = "out_fast",
+	[OO_ESP_OUT_P_OFF] = "out_punt_off",
+	[OO_ESP_OUT_P_RT_STALE] = "out_punt_rt_stale",
+	[OO_ESP_OUT_P_NO_BUNDLE] = "out_punt_no_bundle",
+	[OO_ESP_OUT_P_DEV] = "out_punt_dev",
+	[OO_ESP_OUT_P_STATE] = "out_punt_state",
+	[OO_ESP_OUT_P_MODE] = "out_punt_mode",
+	[OO_ESP_OUT_P_ENCAP] = "out_punt_encap",
+	[OO_ESP_OUT_P_ALGO] = "out_punt_algo",
+	[OO_ESP_OUT_P_ASYNC] = "out_punt_async",
+	[OO_ESP_OUT_P_REQSIZE] = "out_punt_reqsize",
+	[OO_ESP_OUT_P_REPLAY_MODE] = "out_punt_replay_mode",
+	[OO_ESP_OUT_P_FLAGS] = "out_punt_flags",
+	[OO_ESP_OUT_P_AEVENT] = "out_punt_aevent",
+	[OO_ESP_OUT_P_ROUTE] = "out_punt_route",
+	[OO_ESP_OUT_P_NEIGH] = "out_punt_neigh",
+	[OO_ESP_OUT_P_ROOM] = "out_punt_room",
+	[OO_ESP_OUT_P_EXPIRED] = "out_punt_expired",
+	[OO_ESP_OUT_P_SEQ] = "out_punt_seq",
+	[OO_ESP_OUT_MTU] = "out_mtu",
+	[OO_ESP_OUT_NOMEM] = "out_nomem",
+	[OO_ESP_OUT_CRYPTO_ERR] = "out_crypto_err",
+	[OO_ESP_OUT_TX_ERR] = "out_tx_err",
 };
 
 struct oo_esp_stats {
@@ -149,7 +213,8 @@ static DEFINE_PER_CPU(struct oo_esp_stats, oo_esp_stats);
 
 struct oo_esp_ctx {
 	struct scatterlist sg;
-	u8 iv[16] __aligned(OO_ESP_IV_ALIGN);	/* seqiv copies it from the packet */
+	/* seqiv copies it from the packet (in), or makes it from this (out) */
+	u8 iv[16] __aligned(OO_ESP_IV_ALIGN);
 	struct aead_request req;		/* and OO_ESP_REQSIZE for its context */
 };
 static DEFINE_PER_CPU(struct oo_esp_ctx *, oo_esp_ctx);
@@ -236,6 +301,36 @@ static struct net_device *oo_esp_dev(struct net *net, u32 if_id)
 	return NULL;
 }
 
+/* --- what both directions ask of an SA --- */
+
+/*
+ * The transform: rfc4106(gcm(aes)) with a 16 byte ICV under seqiv,
+ * synchronous, and with a request that fits this CPU's. 0, or 1, 2 or 3
+ * for the algo, async and reqsize counters.
+ */
+static int oo_esp_algo_ok(const struct xfrm_state *x)
+{
+	struct crypto_aead *aead;
+
+	/* esp_init_aead(): x->data is the geniv(aead) transform */
+	if (!x->type || x->type->proto != IPPROTO_ESP || !x->aead ||
+	    x->ealg || x->aalg || x->calg ||
+	    strcmp(x->aead->alg_name, "rfc4106(gcm(aes))") ||
+	    x->aead->alg_icv_len != OO_ESP_ICVLEN * 8 ||
+	    !x->geniv || strcmp(x->geniv, "seqiv"))
+		return 1;
+	aead = x->data;
+	if (!aead || crypto_aead_ivsize(aead) != OO_ESP_IVLEN ||
+	    crypto_aead_authsize(aead) != OO_ESP_ICVLEN)
+		return 1;
+	if (crypto_aead_alg(aead)->base.cra_flags & CRYPTO_ALG_ASYNC)
+		return 2;
+	if (crypto_aead_reqsize(aead) > OO_ESP_REQSIZE ||
+	    crypto_aead_alignmask(aead) >= OO_ESP_IV_ALIGN)
+		return 3;
+	return 0;
+}
+
 /* --- receive --- */
 
 /*
@@ -249,7 +344,7 @@ static int oo_esp_state_ok(struct xfrm_state *x, const struct iphdr *iph,
 {
 	const struct xfrm_encap_tmpl *encap = x->encap;
 	const struct in_device *in_dev;
-	struct crypto_aead *aead;
+	int why;
 
 	/* Larval (ACQ) states have a SPI too, but no type or transform yet */
 	if (READ_ONCE(x->km.state) != XFRM_STATE_VALID ||
@@ -271,22 +366,9 @@ static int oo_esp_state_ok(struct xfrm_state *x, const struct iphdr *iph,
 	} else if (encap) {
 		return OO_ESP_P_ENCAP;
 	}
-	/* esp_init_aead(): x->data is the geniv(aead) transform */
-	if (!x->type || x->type->proto != IPPROTO_ESP || !x->aead ||
-	    x->ealg || x->aalg || x->calg ||
-	    strcmp(x->aead->alg_name, "rfc4106(gcm(aes))") ||
-	    x->aead->alg_icv_len != OO_ESP_ICVLEN * 8 ||
-	    !x->geniv || strcmp(x->geniv, "seqiv"))
-		return OO_ESP_P_ALGO;
-	aead = x->data;
-	if (!aead || crypto_aead_ivsize(aead) != OO_ESP_IVLEN ||
-	    crypto_aead_authsize(aead) != OO_ESP_ICVLEN)
-		return OO_ESP_P_ALGO;
-	if (crypto_aead_alg(aead)->base.cra_flags & CRYPTO_ALG_ASYNC)
-		return OO_ESP_P_ASYNC;
-	if (crypto_aead_reqsize(aead) > OO_ESP_REQSIZE ||
-	    crypto_aead_alignmask(aead) >= OO_ESP_IV_ALIGN)
-		return OO_ESP_P_REQSIZE;
+	why = oo_esp_algo_ok(x);
+	if (why)
+		return OO_ESP_P_ALGO + why - 1;
 	/* Only xfrm_replay_check_legacy() and its advance are copied here */
 	if ((x->props.flags & XFRM_STATE_ESN) || x->replay_esn ||
 	    x->repl_mode != XFRM_REPLAY_MODE_LEGACY ||
@@ -667,6 +749,536 @@ bool oo_esp_forward_ok(struct sk_buff *skb, struct oo_esp_pkt *pkt)
 	return true;
 }
 
+/* --- send --- */
+
+/*
+ * Encapsulation, for a flow of the forwarding offload that nf_flowtable
+ * sends out of an xfrm interface. Through the stack such a packet goes
+ * neigh_xmit() on the xfrm interface, xfrmi_xmit() (policy lookup, which
+ * gives the bundle: the SA and the outer packet's route), xfrm_output_one()
+ * (state, lifetime, sequence number and counts under the SA's lock),
+ * xfrm4_tunnel_encap_add(), esp_output(), and ip_output() on the outer route.
+ * The same is done here on the same policies and states, in three steps the
+ * receive path calls in this order:
+ *
+ * oo_esp_out_check()	everything that needs no lock: the bundle, whether its
+ *			SA and route are ones handled here, sizes, next hop
+ * oo_esp_out_take()	under the SA's lock: state, lifetime, and the sequence
+ *			number, taken from x->replay.oseq as the stack takes it
+ * oo_esp_out_build()	the outer headers, the trailer, and the encryption
+ *
+ * A packet is the stack's to send, untouched, until oo_esp_out_take() has
+ * returned true; from then on it is sent or dropped. Both paths number an
+ * SA's packets from the one counter under the one lock, so a number is never
+ * used twice, and seqiv derives the IV from that number in both: this code
+ * hands the SA's own geniv transform the same request esp_output_tail() does.
+ *
+ * The bundle is looked up as xfrmi_xmit() does, but once and then kept, as a
+ * socket keeps its route: dst_check() on it (xfrm_bundle_ok()) fails once the
+ * SA is deleted, expired or replaced by a newer one (its genid), the policy
+ * changes, or either route goes stale, and the lookup is then done again.
+ */
+
+/*
+ * A flow's bundle, or why it isn't one handled here (so that isn't found out
+ * again for every packet). Replaced as a whole, freed after a grace period:
+ * the receive path reads it under RCU without a reference. That is enough
+ * for the SA and its transform too: the bundle holds the SA, and bundles are
+ * destroyed after a grace period of their own (dst_release()).
+ */
+struct oo_esp_bundle {
+	struct dst_entry *dst;	/* held: from xfrm_lookup_with_ifid() */
+	int why;		/* a counter, or -1: handled */
+	/*
+	 * What it was looked up with: the packet's DSCP and mark, and the
+	 * interface's if_id and link, which can be changed (xfrmi_update())
+	 * without anything going stale.
+	 */
+	u32 if_id;
+	int link;
+	u32 mark;
+	u8 tos;
+	struct rcu_head rcu;
+};
+
+/* After a lookup that found nothing, none for this long */
+#define OO_ESP_OUT_RETRY	(HZ / 10)
+/* The stack gets the last sequence numbers, and the error after them */
+#define OO_ESP_OUT_SEQ_MAX	0xffff0000U
+
+static bool (*oo_esp_is_port)(const struct net_device *dev);
+
+static void oo_esp_out_punt(enum oo_esp_stat why)
+{
+	this_cpu_ptr(&oo_esp_stats)->n[why]++;
+}
+
+/* The flow is there, the buffer has no room: the receive path found out */
+void oo_esp_out_no_room(void)
+{
+	oo_esp_out_punt(OO_ESP_OUT_P_ROOM);
+}
+
+void oo_esp_out_off(void)
+{
+	oo_esp_out_punt(OO_ESP_OUT_P_OFF);
+}
+
+/*
+ * A new flow out of the xfrm interface @vpn: @rt is nf_flowtable's route to
+ * it for the flow (what xfrmi_xmit() finds in the skb), the rest the packet
+ * as it leaves, after NAT. False if the route isn't one to @vpn.
+ */
+bool oo_esp_out_flow_init(struct oo_esp_out_flow *ef,
+			  const struct net_device *vpn, struct dst_entry *rt,
+			  __be32 saddr, __be32 daddr, __be16 sport,
+			  __be16 dport, u8 proto)
+{
+	if (!rt || rt->ops->family != AF_INET || rt->xfrm || rt->dev != vpn)
+		return false;
+	if (!dst_hold_safe(rt))
+		return false;
+	ef->rt = rt;
+	RCU_INIT_POINTER(ef->bundle, NULL);
+	ef->retry = jiffies;
+	ef->saddr = saddr;
+	ef->daddr = daddr;
+	ef->sport = sport;
+	ef->dport = dport;
+	ef->proto = proto;
+	return true;
+}
+
+static void oo_esp_bundle_free(struct oo_esp_bundle *b)
+{
+	if (!b)
+		return;
+	dst_release(b->dst);	/* destroyed after a grace period */
+	kfree_rcu(b, rcu);
+}
+
+/* Forget the bundle: the next packet looks it up again. Any time. */
+void oo_esp_out_flow_flush(struct oo_esp_out_flow *ef)
+{
+	oo_esp_bundle_free(unrcu_pointer(xchg(&ef->bundle, NULL)));
+}
+
+/*
+ * The flow is gone and the receive path can't see it any more (after a grace
+ * period, or with the receive path unregistered): nothing puts a bundle back.
+ */
+void oo_esp_out_flow_release(struct oo_esp_out_flow *ef)
+{
+	oo_esp_out_flow_flush(ef);
+	dst_release(ef->rt);
+	ef->rt = NULL;
+}
+
+/*
+ * The xfrm interface as xfrmi_xmit() would use it: its if_id, or 0 if it
+ * isn't a plain one (see oo_esp_dev()).
+ */
+static u32 oo_esp_out_if_id(const struct net_device *vpn, int *link)
+{
+	const struct xfrm_if *xi = netdev_priv(vpn);
+
+	if (xi->p.collect_md || !net_eq(xi->net, dev_net(vpn)) ||
+	    netif_is_l3_slave(vpn))
+		return 0;
+	*link = READ_ONCE(xi->p.link);
+	return READ_ONCE(xi->p.if_id);
+}
+
+/*
+ * Is the bundle @dst, for the interface's @if_id, one this path sends
+ * exactly as the stack would? What can't change while the bundle is valid.
+ * Returns the reason it isn't (a counter), or -1.
+ */
+static int oo_esp_out_bundle_ok(const struct dst_entry *dst, u32 if_id)
+{
+	const struct xfrm_state *x = dst->xfrm;
+	const struct dst_entry *child;
+	struct crypto_aead *aead;
+	int why;
+
+	/* No policy wants the flow transformed: xfrmi_xmit2() drops it */
+	if (!x)
+		return OO_ESP_OUT_P_NO_BUNDLE;
+	/* xfrmi_xmit2() */
+	if (x->if_id != if_id)
+		return OO_ESP_OUT_P_DEV;
+	if (READ_ONCE(x->km.state) != XFRM_STATE_VALID ||
+	    (x->dir && x->dir != XFRM_SA_DIR_OUT))
+		return OO_ESP_OUT_P_STATE;
+	/* One transform, and behind it the route of the outer packet */
+	child = xfrm_dst_child(dst);
+	if (dst->ops->family != AF_INET || !child || child->xfrm ||
+	    child != xfrm_dst_path(dst) || child->ops->family != AF_INET ||
+	    x->props.mode != XFRM_MODE_TUNNEL || x->props.family != AF_INET ||
+	    x->outer_mode.family != AF_INET)
+		return OO_ESP_OUT_P_MODE;
+	/* The ports are read under the SA's lock, in oo_esp_out_take() */
+	if (!x->encap || x->encap->encap_type != UDP_ENCAP_ESPINUDP)
+		return OO_ESP_OUT_P_ENCAP;
+	why = oo_esp_algo_ok(x);
+	if (why)
+		return OO_ESP_OUT_P_ALGO + why - 1;
+	/* esp_output() pads to this, and esp_init_state() counted this */
+	aead = x->data;
+	if (ALIGN(crypto_aead_blocksize(aead), 4) != 4 ||
+	    x->props.header_len != OO_ESP_OUT_HLEN)
+		return OO_ESP_OUT_P_ALGO;
+	/* Only __xfrm_replay_overflow() is copied here */
+	if ((x->props.flags & XFRM_STATE_ESN) || x->replay_esn ||
+	    x->repl_mode != XFRM_REPLAY_MODE_LEGACY ||
+	    !(x->type->flags & XFRM_TYPE_REPLAY_PROT))
+		return OO_ESP_OUT_P_REPLAY_MODE;
+	/*
+	 * Marks: the SA's output mark would go on the packet and into the
+	 * outer route. Traffic flow padding, device offload.
+	 */
+	if (x->mark.m || x->mark.v || x->props.smark.m || x->props.smark.v ||
+	    x->tfcpad || x->xso.dev || x->type_offload || x->security)
+		return OO_ESP_OUT_P_FLAGS;
+	return -1;
+}
+
+/*
+ * Look the flow's bundle up as xfrmi_xmit() does for each packet, for a
+ * packet with @tos and @mark, and keep it. NULL, counted, if there is none.
+ */
+static struct oo_esp_bundle *oo_esp_out_lookup(struct oo_esp_out_flow *ef,
+					       const struct net_device *vpn,
+					       u8 tos, u32 mark)
+{
+	struct oo_esp_bundle *b;
+	struct dst_entry *dst;
+	struct flowi fl = {};
+	int link = 0;
+	u32 if_id;
+
+	if (time_before(jiffies, READ_ONCE(ef->retry))) {
+		oo_esp_out_punt(OO_ESP_OUT_P_NO_BUNDLE);
+		return NULL;
+	}
+
+	if_id = oo_esp_out_if_id(vpn, &link);
+	if (!if_id) {
+		oo_esp_out_punt(OO_ESP_OUT_P_DEV);
+		return NULL;
+	}
+	b = kmalloc(sizeof(*b), GFP_ATOMIC);
+	if (!b) {
+		oo_esp_out_punt(OO_ESP_OUT_NOMEM);
+		return NULL;
+	}
+
+	/* decode_session4() and __xfrm_decode_session(), then xfrmi_xmit() */
+	fl.u.ip4.saddr = ef->saddr;
+	fl.u.ip4.daddr = ef->daddr;
+	fl.u.ip4.fl4_sport = ef->sport;
+	fl.u.ip4.fl4_dport = ef->dport;
+	fl.u.ip4.flowi4_proto = ef->proto;
+	fl.u.ip4.flowi4_tos = tos;
+	fl.flowi_mark = mark;
+	fl.flowi_oif = link;
+
+	/* Takes over the reference on the route, whatever it returns */
+	dst_hold(ef->rt);
+	dst = xfrm_lookup_with_ifid(dev_net(vpn), ef->rt, &fl, NULL, 0, if_id);
+	if (IS_ERR(dst)) {
+		/* No SA yet (the lookup asked for one), or a block policy */
+		kfree(b);
+		WRITE_ONCE(ef->retry, jiffies + OO_ESP_OUT_RETRY);
+		oo_esp_out_punt(OO_ESP_OUT_P_NO_BUNDLE);
+		return NULL;
+	}
+	b->dst = dst;
+	b->if_id = if_id;
+	b->link = link;
+	b->mark = mark;
+	b->tos = tos;
+	b->why = oo_esp_out_bundle_ok(dst, if_id);
+	oo_esp_bundle_free(unrcu_pointer(xchg(&ef->bundle, RCU_INITIALIZER(b))));
+	return b;
+}
+
+/*
+ * Step 1. @iph is the packet as received (before NAT, which changes neither
+ * its length nor its TOS), @len its length, @mark the skb's. False: the
+ * packet is the stack's.
+ */
+bool oo_esp_out_check(struct oo_esp_out_flow *ef, const struct net_device *vpn,
+		      const struct iphdr *iph, unsigned int len, u32 mark,
+		      struct oo_esp_out *eo)
+{
+	/* As decode_session4() */
+	u8 tos = iph->tos & ~INET_ECN_MASK;
+	const struct xfrm_if *xi = netdev_priv(vpn);
+	struct oo_esp_bundle *b;
+	struct dst_entry *dst, *child;
+	const struct rtable *rt;
+	struct net_device *port;
+	struct neighbour *n;
+	struct xfrm_state *x;
+	unsigned int olen;
+	__be32 nexthop;
+
+	if (unlikely(atomic_read(&oo_esp_broken) || !__this_cpu_read(oo_esp_ctx))) {
+		oo_esp_out_punt(OO_ESP_OUT_P_REQSIZE);
+		return false;
+	}
+	/*
+	 * nf_flowtable's own route to the xfrm interface: stale, the software
+	 * path this packet now takes tears the flow down (nf_flow_dst_check()).
+	 */
+	if (unlikely(!dst_check(ef->rt, 0))) {
+		oo_esp_out_punt(OO_ESP_OUT_P_RT_STALE);
+		return false;
+	}
+	b = rcu_dereference(ef->bundle);
+	if (unlikely(!b || b->tos != tos || b->mark != mark ||
+		     b->if_id != READ_ONCE(xi->p.if_id) ||
+		     b->link != READ_ONCE(xi->p.link) ||
+		     !dst_check(b->dst, 0))) {
+		b = oo_esp_out_lookup(ef, vpn, tos, mark);
+		if (!b)
+			return false;
+	}
+	if (unlikely(b->why >= 0)) {
+		oo_esp_out_punt(b->why);
+		return false;
+	}
+	dst = b->dst;
+	x = dst->xfrm;
+	child = xfrm_dst_child(dst);
+
+	/* __xfrm_replay_overflow() then sends events (xfrm_replay_notify()) */
+	if (unlikely(xfrm_aevent_is_on(xs_net(x)))) {
+		oo_esp_out_punt(OO_ESP_OUT_P_AEVENT);
+		return false;
+	}
+
+	/*
+	 * The outer packet's way out, as ip_finish_output2() would take it:
+	 * a unicast route straight out of an Octeon port, to a neighbour
+	 * whose address is known. Anything on top of the port (a VLAN, PPPoE,
+	 * a bridge, a bond) is the stack's.
+	 */
+	rt = dst_rtable(child);
+	port = child->dev;
+	if (unlikely(rt->rt_type != RTN_UNICAST || child->lwtstate ||
+		     (rt->rt_flags & (RTCF_BROADCAST | RTCF_MULTICAST |
+				      RTCF_LOCAL)) ||
+		     (rt->rt_gw_family && rt->rt_gw_family != AF_INET) ||
+		     !port || port == vpn || !oo_esp_is_port(port) ||
+		     port->addr_len != ETH_ALEN ||
+		     netif_is_bond_slave(port) || netif_is_bridge_port(port) ||
+		     !(port->flags & IFF_UP))) {
+		oo_esp_out_punt(OO_ESP_OUT_P_ROUTE);
+		return false;
+	}
+
+	/*
+	 * xfrmi_xmit2() checks the packet against the bundle's MTU and sends
+	 * the ICMP; without DF the stack fragments the outer packet. Neither
+	 * is done here. esp_output(): the trailer pads to 4 bytes.
+	 */
+	eo->clen = ALIGN(len + 2, 4);
+	olen = OO_ESP_OUT_HLEN + eo->clen + OO_ESP_ICVLEN;
+	if (unlikely(len > dst_mtu(dst) || olen > dst_mtu(child) ||
+		     olen > READ_ONCE(port->mtu))) {
+		oo_esp_out_punt(OO_ESP_OUT_MTU);
+		return false;
+	}
+
+	nexthop = rt_nexthop(rt, x->id.daddr.a4);
+	n = __ipv4_neigh_lookup_noref(port, (__force u32)nexthop);
+	if (unlikely(!n || !(READ_ONCE(n->nud_state) & NUD_VALID))) {
+		/* The stack resolves it, and sends the packet when it has */
+		oo_esp_out_punt(OO_ESP_OUT_P_NEIGH);
+		return false;
+	}
+	neigh_ha_snapshot(eo->eth, n, port);
+	ether_addr_copy(eo->eth + ETH_ALEN, port->dev_addr);
+	/*
+	 * As the neighbour's own output would for a stale entry: have it
+	 * confirmed again (and note it is in use), or it is never refreshed
+	 * while all the traffic to it comes from here.
+	 */
+	neigh_event_send(n, NULL);
+
+	eo->b = b;
+	eo->x = x;
+	eo->port = port;
+	eo->hlen = OO_ESP_OUT_HLEN;
+	eo->tlen = eo->clen - len + OO_ESP_ICVLEN;
+	return true;
+}
+
+/*
+ * Step 2, with nothing left that could stop the packet: xfrm_output_one()
+ * under the SA's lock, with __xfrm_replay_overflow() for the sequence
+ * number. False: the packet is the stack's, and no number was taken.
+ */
+bool oo_esp_out_take(struct oo_esp_out *eo, unsigned int len)
+{
+	struct xfrm_state *x = eo->x;
+	const struct xfrm_dst *xdst = (const struct xfrm_dst *)eo->b->dst;
+	enum oo_esp_stat why;
+	time64_t now;
+	int i;
+
+	spin_lock(&x->lock);
+	why = OO_ESP_OUT_P_STATE;
+	if (unlikely(x->km.state != XFRM_STATE_VALID))
+		goto punt;
+	/* esp_output_encap() reads these under the lock too */
+	why = OO_ESP_OUT_P_ENCAP;
+	if (unlikely(x->encap->encap_type != UDP_ENCAP_ESPINUDP))
+		goto punt;
+	/*
+	 * The last numbers before the counter wraps are the stack's to give
+	 * out, with the error and the audit record that follow them.
+	 */
+	why = OO_ESP_OUT_P_SEQ;
+	if (unlikely(x->replay.oseq >= OO_ESP_OUT_SEQ_MAX))
+		goto punt;
+	/* Expired now: the stack drops the packet and counts it */
+	why = OO_ESP_OUT_P_EXPIRED;
+	if (unlikely(xfrm_state_check_expire(x)))
+		goto punt;
+
+	eo->seq = ++x->replay.oseq;
+	eo->sport = x->encap->encap_sport;
+	eo->dport = x->encap->encap_dport;
+	x->curlft.bytes += len;
+	x->curlft.packets++;
+	now = ktime_get_real_seconds();
+	x->lastused = now;
+	spin_unlock(&x->lock);
+
+	/* xfrm_lookup_with_ifid() notes the policies' use with every packet */
+	for (i = 0; i < xdst->num_pols; i++)
+		if (READ_ONCE(xdst->pols[i]->curlft.use_time) != now)
+			WRITE_ONCE(xdst->pols[i]->curlft.use_time, now);
+	return true;
+
+punt:
+	spin_unlock(&x->lock);
+	oo_esp_out_punt(why);
+	return false;
+}
+
+/*
+ * Step 3. The packet at @l3, @len long and ready to leave (after NAT, TTL
+ * and checksums), becomes the outer packet that starts eo->hlen before it
+ * and ends eo->tlen behind it: the caller has checked that the buffer has
+ * both. Returns the outer packet's length, or 0: the packet is dropped,
+ * and the skb with it (CVM_OCT_RX_TAKEN_SKB).
+ */
+unsigned int oo_esp_out_build(struct oo_esp_out *eo, struct net_device *vpn,
+			      struct sk_buff *skb, u8 *l3, unsigned int len)
+{
+	const struct iphdr *in = (const struct iphdr *)l3;
+	struct iphdr *top = (struct iphdr *)(l3 - OO_ESP_OUT_HLEN);
+	struct udphdr *uh = (struct udphdr *)(top + 1);
+	struct ip_esp_hdr *esph = (struct ip_esp_hdr *)(uh + 1);
+	struct oo_esp_ctx *ctx = __this_cpu_read(oo_esp_ctx);
+	struct dst_entry *dst = eo->b->dst;
+	struct xfrm_state *x = eo->x;
+	unsigned int plen = eo->clen - len, elen, i;
+	struct aead_request *req = &ctx->req;
+	u8 *tail = l3 + len;
+	__be64 seqno;
+	int flags, err;
+
+	/* esp_output_fill_trailer(): padding 1, 2, ..., its length, IPv4 inside */
+	for (i = 0; i < plen - 2; i++)
+		tail[i] = i + 1;
+	tail[plen - 2] = plen - 2;
+	tail[plen - 1] = IPPROTO_IPIP;
+
+	/* xfrm4_tunnel_encap_add() */
+	elen = sizeof(*esph) + OO_ESP_IVLEN + eo->clen + OO_ESP_ICVLEN;
+	flags = x->props.flags;
+	top->version = 4;
+	top->ihl = 5;
+	if (x->props.extra_flags & XFRM_SA_XFLAG_DONT_ENCAP_DSCP)
+		top->tos = 0;
+	else
+		top->tos = in->tos;
+	top->tos = INET_ECN_encapsulate(top->tos, in->tos);
+	if (flags & XFRM_STATE_NOECN)
+		IP_ECN_clear(top);
+	top->tot_len = htons(sizeof(*top) + sizeof(*uh) + elen);
+	top->frag_off = (flags & XFRM_STATE_NOPMTUDISC) ?
+			0 : (in->frag_off & htons(IP_DF));
+	top->ttl = ip4_dst_hoplimit(xfrm_dst_child(dst));
+	top->saddr = x->props.saddr.a4;
+	top->daddr = x->id.daddr.a4;
+	/*
+	 * ip_select_ident(), without a socket: 0 with DF, else from the
+	 * generator, which the stack asks while the protocol still says IPIP.
+	 */
+	top->protocol = IPPROTO_IPIP;
+	top->id = 0;
+	if (!(top->frag_off & htons(IP_DF)))
+		__ip_select_ident(dev_net(dst->dev), top, 1);
+	top->protocol = IPPROTO_UDP;
+	ip_send_check(top);
+
+	/* esp_output_udp_encap() */
+	uh->source = eo->sport;
+	uh->dest = eo->dport;
+	uh->len = htons(sizeof(*uh) + elen);
+	uh->check = 0;
+
+	/*
+	 * esp_output() and esp_output_tail(), for a linear packet without
+	 * ESN: the ESP header is the associated data, and seqiv makes the IV
+	 * behind it out of the sequence number it is given here.
+	 */
+	esph->spi = x->id.spi;
+	esph->seq_no = htonl(eo->seq);
+	seqno = cpu_to_be64(eo->seq);
+	sg_init_one(&ctx->sg, esph, elen);
+	aead_request_set_tfm(req, x->data);
+	aead_request_set_callback(req, 0, oo_esp_async_done, NULL);
+	aead_request_set_crypt(req, &ctx->sg, &ctx->sg,
+			       OO_ESP_IVLEN + eo->clen, ctx->iv);
+	aead_request_set_ad(req, sizeof(*esph));
+	memset(ctx->iv, 0, sizeof(ctx->iv));
+	memcpy(ctx->iv, &seqno, OO_ESP_IVLEN);
+	err = crypto_aead_encrypt(req);
+	if (unlikely(err == -EINPROGRESS || err == -EBUSY)) {
+		oo_esp_went_async(err);
+		return 0;
+	}
+	if (unlikely(err)) {
+		/* As xfrmi_xmit2() counts an error from the output path */
+		oo_esp_out_punt(OO_ESP_OUT_CRYPTO_ERR);
+		DEV_STATS_INC(vpn, tx_errors);
+		DEV_STATS_INC(vpn, tx_aborted_errors);
+		kfree_skb(skb);
+		return 0;
+	}
+	return sizeof(*top) + sizeof(*uh) + elen;
+}
+
+/* The outer packet went to PKO: @len the inner packet's, @err what PKO said */
+void oo_esp_out_sent(struct net_device *vpn, unsigned int len, int err)
+{
+	if (unlikely(err)) {
+		oo_esp_out_punt(OO_ESP_OUT_TX_ERR);
+		DEV_STATS_INC(vpn, tx_errors);
+		DEV_STATS_INC(vpn, tx_aborted_errors);
+		return;
+	}
+	oo_esp_out_punt(OO_ESP_OUT_FAST);
+	dev_sw_netstats_tx_add(vpn, 1, len);
+}
+
 void oo_esp_show(struct seq_file *m)
 {
 	u64 sum[OO_ESP_STAT_MAX] = {};
@@ -677,14 +1289,22 @@ void oo_esp_show(struct seq_file *m)
 			sum[i] += READ_ONCE(per_cpu_ptr(&oo_esp_stats, cpu)->n[i]);
 	seq_printf(m, "esp_fastpath %s\n", atomic_read(&oo_esp_broken) ? "broken" :
 		   READ_ONCE(oo_esp_fastpath) ? "on" : "off");
+	seq_printf(m, "esp_fastpath_out %s\n",
+		   atomic_read(&oo_esp_broken) ? "broken" :
+		   READ_ONCE(oo_esp_fastpath_out) ? "on" : "off");
 	for (i = 0; i < OO_ESP_STAT_MAX; i++)
 		seq_printf(m, "esp_%s %llu\n", oo_esp_stat_names[i], sum[i]);
 }
 
-int oo_esp_init(void)
+int oo_esp_init(bool (*is_port)(const struct net_device *dev))
 {
 	int cpu;
 
+	BUILD_BUG_ON(OO_ESP_OUT_P_ASYNC != OO_ESP_OUT_P_ALGO + 1 ||
+		     OO_ESP_OUT_P_REQSIZE != OO_ESP_OUT_P_ALGO + 2 ||
+		     OO_ESP_P_ASYNC != OO_ESP_P_ALGO + 1 ||
+		     OO_ESP_P_REQSIZE != OO_ESP_P_ALGO + 2);
+	oo_esp_is_port = is_port;
 	for_each_possible_cpu(cpu) {
 		struct oo_esp_ctx *ctx;
 

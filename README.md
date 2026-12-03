@@ -184,7 +184,7 @@ driver's receive path, instead of sending it up the stack (outer `ip_rcv`, connt
 socket, `xfrm_input`, a gro_cell, then the inner packet's forwarding). The inner packet then takes
 the forwarding offload as a packet received on the SA's xfrm interface: out through PKO if
 nf_flowtable offloaded its flow, to the stack as a packet from that interface if not. Only the
-receive side; sending still goes through the stack.
+receive side; sending is `esp_fastpath_out`, below.
 
 ```sh
 echo 1 > /sys/module/octeon_offload/parameters/esp_fastpath   # 0 turns it off again
@@ -256,5 +256,90 @@ Not the same as the stack:
 - xfrm's MIB counters (`/proc/net/xfrm_stat`, not built here) aren't kept; the SA's own
   (`replay`, `replay-window`, `integrity-failed`) are.
 - Decryption runs on the core that receives (CPU0 with one receive group), not on an RPS core.
+
+### ESP send fast path (experimental, off by default)
+
+With `esp_fastpath_out=1`, a flow that nf_flowtable sends out of an xfrm interface is encrypted in
+the receive path too, and leaves as ESP in UDP through the port the SA's peer is behind, instead
+of going through the software flowtable, `xfrmi_xmit()`, the policy lookup, `xfrm_output()`,
+`esp_output()` and `ip_output()`. The point is order as much as speed: the stack encrypts a
+tunnel's packets on whatever cores RPS spreads the inner flows over, so their ESP sequence numbers
+leave out of order and a peer with the default 32 packet replay window drops them. Here they are
+numbered and sent one after the other on the core that receives.
+
+```sh
+echo 1 > /sys/module/octeon_offload/parameters/esp_fastpath_out   # 0 turns it off again
+```
+
+A switch of its own, independent of `esp_fastpath`, and it can be flipped at any time: while it
+is off, flows out of an xfrm interface are refused (`refused_esp_off`) and offered again once it
+is on; turned off, the flows already taken go back to the stack packet by packet
+(`esp_out_punt_off`).
+
+What is offloaded: IPv4 TCP and UDP flows received on a port (not ones that came out of a tunnel
+here: `refused_esp_out`, as IPv6 and GRE), with or without NAT, whose packets fit the tunnel. The
+SA is the one the stack would use: the first packet does `xfrmi_xmit()`'s policy lookup
+(`xfrm_lookup_with_ifid()` with the interface's `if_id`, for the packet as it leaves after NAT),
+and the flow keeps the bundle it returns (the SA and the outer packet's route), as a socket keeps
+its route. Every packet checks it the way the stack checks a cached one (`xfrm_bundle_ok()`): it
+is stale, and looked up again, once the SA is deleted, expired or replaced by a rekeyed one, a
+policy changes, or a route does. Then, under the SA's lock and as `xfrm_output_one()`: state,
+lifetime (`xfrm_state_check_expire()`), the sequence number from `x->replay.oseq`, and the byte,
+packet and last-used counts. Both paths number an SA's packets from that one counter under that
+one lock, and both hand the number to the SA's own `seqiv` transform to make the IV, so a number
+or IV is never used twice whichever path a packet takes. The outer header is built as
+`xfrm4_tunnel_encap_add()` builds it (DSCP and ECN from the inner packet, DF copied unless the SA
+says otherwise, the route's TTL, an ID from the kernel's generator when DF is clear), the
+trailer as `esp_output()`. The frame goes to the outer route's next hop, whose MAC address comes
+from the neighbour table for every packet (a stale entry is put up for confirmation, as the
+stack's output would).
+
+Every reason not to do this is found before the sequence number is taken and before the packet
+is touched, and the packet then goes to the stack as it was received. `esp_out_punt_*`:
+
+| counter | left to the stack because |
+| --- | --- |
+| `off` | `esp_fastpath_out` was turned off after the flow was taken |
+| `rt_stale` | the flow's route to the xfrm interface is stale (the stack then ends the flow) |
+| `no_bundle` | the lookup gave no SA: no policy, no SA yet (the lookup asked strongSwan for one), a block policy; tried again after 100 ms |
+| `dev` | the xfrm interface collects metadata, crosses namespaces or is in a VRF, or the SA has another `if_id` |
+| `state` | the SA isn't valid any more, or is an inbound one |
+| `mode` | not a single IPv4 tunnel mode SA |
+| `encap` | not ESP in UDP |
+| `algo`, `async`, `reqsize` | as for receive |
+| `replay_mode` | ESN |
+| `flags` | the SA has a mark, an output mark, TFC padding, device offload or a security context |
+| `aevent` | something listens for xfrm replay events |
+| `route` | the outer packet's route isn't unicast straight out of an Octeon port (a VLAN, PPPoE, bridge or bond on top is the stack's) |
+| `neigh` | the next hop's MAC address isn't known yet |
+| `room` | the buffer has no room for the headers in front or the trailer behind |
+| `expired` | the SA's hard lifetime ran out with this packet |
+| `seq` | the SA is within 65536 packets of its last sequence number |
+
+and `esp_out_mtu`: the packet is bigger than the bundle's MTU (what `xfrmi_xmit()` checks), or the
+outer packet than the route's or the port's. The stack then sends the ICMP "fragmentation
+needed", or without DF fragments the outer packet; neither is done here. `esp_out_nomem`: no
+memory to keep a bundle. `esp_out_fast` counts the packets sent, which also count as
+`tx_packets` and `tx_bytes` (inner length) on the xfrm interface; `esp_out_crypto_err` and
+`esp_out_tx_err` (PKO's queue is full) are drops after the sequence number was taken, counted as
+`tx_errors` there.
+
+Not the same as the stack:
+
+- Neither the inner packet (`xfrm4_output()`'s POSTROUTING) nor the outer one (OUTPUT,
+  POSTROUTING) passes netfilter, and the outer packet doesn't refresh the conntrack entry of the
+  UDP 4500 connection or pass the port's qdisc, as with every offloaded flow.
+- The policy lookup is done per flow and bundle, not per packet: a new policy or SA takes effect
+  through the same staleness checks a connected socket relies on. The lookup is done again
+  when a packet's DSCP or mark differs from the last one's (the outer route may depend on
+  them), or the interface's `if_id` or link was changed.
+- No ICMP and no fragmentation here (above), and nothing if PKO's queue is full: the packet is
+  dropped, where the stack would queue it in the port's qdisc.
+- Encryption runs on the core that receives.
+
+`/proc/octeon_offload` also lists the flowtable bindings (`bound <device> <flowtable>`), and the
+kernel log says how many flowtables a device is bound to after each bind and unbind: when fw4
+reloads, nftables binds the new flowtable before it unbinds the old one, so "unbound" is the
+last message, with "still bound to 1".
 
 GPL-2.0.

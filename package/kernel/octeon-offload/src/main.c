@@ -22,8 +22,9 @@
  *
  * With esp_fastpath=1, received IPsec ESP for this router's tunnel mode SAs
  * is decrypted here too, and flows that come out of the tunnel (received on
- * an xfrm interface, as nf_flowtable sees them) are forwarded as above. See
- * esp.c.
+ * an xfrm interface, as nf_flowtable sees them) are forwarded as above. With
+ * esp_fastpath_out=1, flows that nf_flowtable sends out of an xfrm interface
+ * are encrypted here and leave as ESP. See esp.c.
  *
  * Safe on several cores at once (octeon_ethernet.receive_group_order): the
  * counters are per CPU or atomic, flows are looked up under RCU, and the
@@ -63,6 +64,7 @@
 #include <net/netfilter/nf_flow_table.h>
 #include <net/pkt_cls.h>
 #include <asm/octeon/octeon.h>
+#include <asm/octeon/cvmx-config.h>
 #include <asm/octeon/cvmx-pip-defs.h>
 #include <asm/octeon/cvmx-wqe.h>
 #include <asm/octeon/octeon-ethernet-offload.h>
@@ -155,7 +157,8 @@ enum oo_refusal {
 	OO_R_PPPOE,		/* PPPoE we don't handle: two sessions, tag inside */
 	OO_R_COOKIE,		/* the cookie isn't the tuple the rule was built from */
 	OO_R_BOND,		/* out of a bond we can't follow: mode, policy, slaves */
-	OO_R_ESP_OFF,		/* received on an xfrm interface, without esp_fastpath */
+	OO_R_ESP_OFF,		/* in or out of an xfrm interface, without esp_fastpath[_out] */
+	OO_R_ESP_OUT,		/* out of an xfrm interface, but not IPv4 TCP/UDP from a port */
 	OO_R_MAX
 };
 
@@ -177,6 +180,7 @@ static const char * const oo_refusal_names[OO_R_MAX] = {
 	[OO_R_COOKIE] = "cookie",
 	[OO_R_BOND] = "bond",
 	[OO_R_ESP_OFF] = "esp_off",
+	[OO_R_ESP_OUT] = "esp_out",
 };
 
 static atomic64_t oo_refused_by[OO_R_MAX];
@@ -224,6 +228,13 @@ struct oo_flow {
 	u16 mtu;			/* of the route out (ppp0's for PPPoE), or 0 */
 	struct net_device *out;		/* an Octeon port, or a bond of them */
 	netdevice_tracker out_tracker;
+	/*
+	 * Or an xfrm interface: the packet leaves as ESP, through whatever
+	 * port the SA's peer is behind (esp.c). eth[] and the out_ fields
+	 * are unused then.
+	 */
+	bool esp_out;
+	struct oo_esp_out_flow esp;
 	/* Out of a bond: its slave for this flow, as bond_xmit_hash() picks */
 	bool bond;
 	u8 bond_mode;
@@ -507,6 +518,8 @@ static enum cvm_oct_rx_result oo_rx(struct net_device *dev,
 	struct oo_pcpu_stats *st = this_cpu_ptr(&oo_pcpu);
 	struct oo_key key = {};
 	struct oo_esp_pkt esp = {};
+	struct oo_esp_out eo;
+	bool esp_out;
 	struct oo_flow *flow;
 	struct net_device *out;
 	unsigned int len, mtu, max = ~0U, l3_offset = 0, encap;
@@ -719,20 +732,68 @@ again:
 	}
 
 	/*
+	 * Into an IPsec tunnel: is this a packet to encrypt here, and what
+	 * goes around it? The flow's way out is the xfrm interface; the port
+	 * is the one the outer packet leaves by. (Never a packet out of a
+	 * tunnel: oo_flow_parse() refuses such flows.)
+	 */
+	esp_out = flow->esp_out;
+	encap = (flow->out_vlan ? VLAN_HLEN : 0) +
+		(flow->out_pppoe ? PPPOE_SES_HLEN : 0);
+	if (esp_out) {
+		if (unlikely(!oo_esp_out_enabled() || esp.x)) {
+			oo_esp_out_off();
+			goto pass;
+		}
+		if (!oo_esp_out_check(&flow->esp, flow->out,
+				      (struct iphdr *)l3, len, skb->mark, &eo))
+			goto pass;
+		out = eo.port;
+		encap = eo.hlen;
+	}
+
+	/*
 	 * The frame now starts where its new Ethernet header, tag and PPPoE
 	 * header end at the IP header: later for a tag or PPPoE header taken
 	 * off, earlier (into the buffer's headroom,
-	 * CVMX_HELPER_FIRST_MBUFF_SKIP) for one put on.
+	 * CVMX_HELPER_FIRST_MBUFF_SKIP) for one put on, or for the headers
+	 * of a tunnel.
 	 */
-	encap = (flow->out_vlan ? VLAN_HLEN : 0) +
-		(flow->out_pppoe ? PPPOE_SES_HLEN : 0);
 	new_mac = l3 - ETH_HLEN - encap;
 	addr = work->packet_ptr.s.addr + (new_mac - mac);
 	/* back counts the 128-byte lines from addr to the buffer's start */
 	if (unlikely((addr >> 7) <
 		     (work->packet_ptr.s.addr >> 7) - work->packet_ptr.s.back)) {
-		st->bypassed++;
+		if (esp_out)
+			oo_esp_out_no_room();
+		else
+			st->bypassed++;
 		goto pass;
+	}
+	if (esp_out) {
+		/*
+		 * The ESP trailer and ICV go behind the packet, over whatever
+		 * followed it in the frame, and must end inside the pool
+		 * buffer: behind that is the skb's shared info. The buffer
+		 * starts on the line back counts to, which is as far from
+		 * the frame in memory as it is in physical addresses.
+		 */
+		const u8 *buf = mac - (work->packet_ptr.s.addr -
+				       (((work->packet_ptr.s.addr >> 7) -
+					 work->packet_ptr.s.back) << 7));
+
+		if (unlikely(l3 + len + eo.tlen > buf + CVMX_FPA_PACKET_POOL_SIZE ||
+			     l3 + len + eo.tlen > skb_end_pointer(skb) ||
+			     new_mac < buf)) {
+			oo_esp_out_no_room();
+			goto pass;
+		}
+		/*
+		 * Last: the SA's lock, and a sequence number. With it the
+		 * packet is no longer the stack's to send.
+		 */
+		if (!oo_esp_out_take(&eo, len))
+			goto pass;
 	}
 	/*
 	 * Out of an IPsec tunnel: only what its policy lets through. Last
@@ -743,7 +804,9 @@ again:
 		return CVM_OCT_RX_TAKEN_SKB;
 	/* Built back to front from the IP header: [PPPoE], type, [tag], MACs */
 	p = l3;
-	if (flow->out_pppoe) {
+	if (esp_out) {
+		/* Later, around the outer packet: see below */
+	} else if (flow->out_pppoe) {
 		p -= PPPOE_SES_HLEN;
 		p[0] = 0x11;
 		p[1] = 0;
@@ -754,7 +817,8 @@ again:
 	} else {
 		put_unaligned(proto, (__be16 *)(p - 2));
 	}
-	memcpy(new_mac, flow->eth, sizeof(flow->eth));
+	if (!esp_out)
+		memcpy(new_mac, flow->eth, sizeof(flow->eth));
 	if (flow->out_vlan) {
 		put_unaligned(htons(ETH_P_8021Q), (__be16 *)(new_mac + 12));
 		put_unaligned_be16(flow->out_tci, new_mac + 14);
@@ -785,8 +849,11 @@ again:
 
 		iph->ttl--;
 		if (flow->nat) {
-			if (unchecked) {
-				/* PIP didn't check it, so don't recompute it */
+			if (unchecked || esp_out) {
+				/*
+				 * PIP didn't check it, so don't recompute it;
+				 * or PKO can't: it will be ciphertext.
+				 */
 				oo_nat_l4_csum(flow, l4, iph->saddr, iph->daddr,
 					       ports[0], ports[1]);
 			} else {
@@ -807,6 +874,21 @@ again:
 	if (pppoe_in && unlikely(pppoe_rx_spread))
 		oo_pip_spread(work, key.vlan);
 
+	if (esp_out) {
+		/*
+		 * The packet is as it leaves: now the outer packet around
+		 * it, and that one's Ethernet header. The frame is at least
+		 * the 44 bytes of tunnel headers longer than the shortest.
+		 */
+		unsigned int olen = oo_esp_out_build(&eo, flow->out, skb, l3, len);
+
+		if (unlikely(!olen))
+			return CVM_OCT_RX_TAKEN_SKB;
+		memcpy(new_mac, eo.eth, sizeof(eo.eth));
+		put_unaligned(htons(ETH_P_IP), (__be16 *)(new_mac + 2 * ETH_ALEN));
+		work->word1.len = ETH_HLEN + olen;
+	}
+
 	atomic64_inc(&flow->packets);
 	atomic64_add(len, &flow->bytes);
 	if (READ_ONCE(flow->lastused) != jiffies)
@@ -824,6 +906,8 @@ again:
 		st->tx_errors++;
 	else
 		st->hits++;
+	if (esp_out)
+		oo_esp_out_sent(flow->out, len, err);
 	return CVM_OCT_RX_TAKEN_WORK;
 
 pass:
@@ -1233,6 +1317,8 @@ static enum oo_refusal oo_flow_parse(struct flow_rule *rule,
 				return OO_R_OUT_DEV;
 			if (netif_is_bond_master(act->dev))
 				flow->bond = true;
+			else if (oo_esp_is_xfrmi(act->dev))
+				flow->esp_out = true;	/* see below */
 			else if (!oo_drv.is_port(act->dev))
 				return OO_R_OUT_DEV;
 			flow->out = act->dev;
@@ -1273,11 +1359,47 @@ static enum oo_refusal oo_flow_parse(struct flow_rule *rule,
 	/* GRE has no ports to rewrite, and its NAT needs PPTP's call IDs */
 	if (flow->nat && flow->key.proto == IPPROTO_GRE)
 		return OO_R_NAT;
+	if (flow->esp_out) {
+		/*
+		 * Out of an xfrm interface: nf_flowtable knows no more than
+		 * that (the MAC addresses in its rule are the interface's
+		 * and its neighbour entry's, all zero). The receive path
+		 * finds the SA and the outer packet's way out. Only what
+		 * oo_esp_out_check() and xfrmi_xmit() agree on: IPv4 TCP or
+		 * UDP, received on a port (not decrypted here first), sent
+		 * to the interface by a route (xmit_type NEIGH: the tuple
+		 * then holds it) and with nothing else put on.
+		 */
+		if (!oo_esp_out_enabled())
+			return OO_R_ESP_OFF;
+		if (flow->key.l3 != 4 || flow->key.proto == IPPROTO_GRE ||
+		    oo_esp_is_xfrmi(in) || flow->out_vlan || flow->out_pppoe ||
+		    t->xmit_type != FLOW_OFFLOAD_XMIT_NEIGH ||
+		    !oo_esp_out_flow_init(&flow->esp, flow->out, t->dst_cache,
+					  flow->src, flow->dst, flow->sport,
+					  flow->dport, flow->key.proto))
+			return OO_R_ESP_OUT;
+		return OO_OK;
+	}
 	if (!flow->out || eth_seen != OO_ETH_ALL)
 		return OO_R_INCOMPLETE;
 	if (flow->bond)
 		return oo_bond_parse(flow);
 	return OO_OK;
+}
+
+/* A flow not added after all: what oo_flow_parse() took for it */
+static void oo_flow_discard(struct oo_flow *flow)
+{
+	if (flow->esp_out && flow->esp.rt)
+		oo_esp_out_flow_release(&flow->esp);
+	kfree(flow);
+}
+
+/* The receive path no longer sees the flow: nothing gives it a bundle now */
+static void oo_flow_free_rcu(struct rcu_head *rcu)
+{
+	oo_flow_discard(container_of(rcu, struct oo_flow, rcu));
 }
 
 /* Under oo_lock */
@@ -1292,7 +1414,7 @@ static void oo_flow_remove(struct oo_flow *flow)
 	atomic64_inc(&oo_removed);
 	netdev_put(flow->out, &flow->out_tracker);
 	/* The receive path may still be forwarding with it */
-	kfree_rcu(flow, rcu);
+	call_rcu(&flow->rcu, oo_flow_free_rcu);
 }
 
 /* Module exit: the receive path is gone, no RCU grace period needed */
@@ -1301,7 +1423,7 @@ static void oo_flow_free(void *ptr, void *arg)
 	struct oo_flow *flow = ptr;
 
 	netdev_put(flow->out, &flow->out_tracker);
-	kfree(flow);
+	oo_flow_discard(flow);
 }
 
 static bool oo_have_cookie(unsigned long cookie)
@@ -1340,7 +1462,8 @@ static int oo_flow_add(struct oo_block_priv *priv, struct flow_cls_offload *f)
 	atomic64_inc(&oo_offered);
 	/*
 	 * Out of an IPsec tunnel: its packets only get here decrypted by
-	 * oo_esp_rx(). Offered again once that is on (see oo_reoffered).
+	 * oo_esp_rx(). Offered again once that is on (see oo_reoffered), as
+	 * is a flow into a tunnel that oo_flow_parse() refuses for the same.
 	 */
 	if (oo_esp_is_xfrmi(priv->dev) && !oo_esp_enabled())
 		return oo_flow_refuse(OO_R_ESP_OFF, -EOPNOTSUPP);
@@ -1358,14 +1481,14 @@ static int oo_flow_add(struct oo_block_priv *priv, struct flow_cls_offload *f)
 			    (const struct flow_offload_tuple *)f->cookie,
 			    priv->dev, flow);
 	if (why != OO_OK) {
-		kfree(flow);
+		oo_flow_discard(flow);
 		return oo_flow_refuse(why, -EOPNOTSUPP);
 	}
 
 	mutex_lock(&oo_lock);
 	if (priv->dying) {
 		mutex_unlock(&oo_lock);
-		kfree(flow);
+		oo_flow_discard(flow);
 		atomic64_dec(&oo_offered);
 		return -EOPNOTSUPP;
 	}
@@ -1374,7 +1497,7 @@ static int oo_flow_add(struct oo_block_priv *priv, struct flow_cls_offload *f)
 	if (err == -EEXIST) {
 		/* Offered again while we were parsing it */
 		mutex_unlock(&oo_lock);
-		kfree(flow);
+		oo_flow_discard(flow);
 		atomic64_dec(&oo_offered);
 		atomic64_inc(&oo_reoffered);
 		return 0;
@@ -1402,7 +1525,7 @@ static int oo_flow_add(struct oo_block_priv *priv, struct flow_cls_offload *f)
 
 err_unlock:
 	mutex_unlock(&oo_lock);
-	kfree(flow);
+	oo_flow_discard(flow);
 	return oo_flow_refuse(why, err);
 }
 
@@ -1546,6 +1669,29 @@ static void oo_flows_purge_port(const struct net_device *dev, u16 vlan)
 	oo_flows_purge(oo_match_port, &pv);
 }
 
+/*
+ * A port goes down or away: the bundles of the flows into tunnels may hold
+ * routes out of it (and so the port). Stale now, they are only replaced by
+ * a flow's next packet; drop them all here. Other flows' are looked up again.
+ */
+static void oo_esp_out_flush(void)
+{
+	struct rhashtable_iter iter;
+	struct oo_flow *flow;
+
+	mutex_lock(&oo_lock);
+	rhashtable_walk_enter(&oo_cookies, &iter);
+	rhashtable_walk_start(&iter);
+	while ((flow = rhashtable_walk_next(&iter))) {
+		/* -EAGAIN, a resize: each flow is still seen at least once */
+		if (!IS_ERR(flow) && flow->esp_out)
+			oo_esp_out_flow_flush(&flow->esp);
+	}
+	rhashtable_walk_stop(&iter);
+	rhashtable_walk_exit(&iter);
+	mutex_unlock(&oo_lock);
+}
+
 /* The flows over PPPoE, in or out */
 static bool oo_match_pppoe(const struct oo_flow *flow, const void *arg)
 {
@@ -1561,6 +1707,19 @@ static struct oo_block_priv *oo_block_priv_lookup(struct net_device *dev,
 		if (priv->dev == dev && priv->flowtable == flowtable)
 			return priv;
 	return NULL;
+}
+
+/* How many flowtables @dev is bound to: two while fw4 swaps its ruleset */
+static unsigned int oo_block_count(const struct net_device *dev)
+{
+	struct oo_block_priv *priv;
+	unsigned int n = 0;
+
+	mutex_lock(&oo_block_lock);
+	list_for_each_entry(priv, &oo_block_priv_list, list)
+		n += priv->dev == dev;
+	mutex_unlock(&oo_block_lock);
+	return n;
 }
 
 static void oo_block_release(void *cb_priv)
@@ -1612,7 +1771,8 @@ static int oo_setup_block(struct net_device *dev, struct Qdisc *sch,
 		flow_block_cb_add(block_cb, bo);
 		list_add_tail(&block_cb->driver_list, &oo_block_cb_list);
 		atomic64_inc(&oo_binds);
-		pr_info("%s: bound to a flowtable\n", dev->name);
+		pr_info("%s: bound to flowtable %p (now bound to %u)\n",
+			dev->name, data, oo_block_count(dev));
 		return 0;
 	case FLOW_BLOCK_UNBIND:
 		mutex_lock(&oo_block_lock);
@@ -1644,7 +1804,9 @@ static int oo_setup_block(struct net_device *dev, struct Qdisc *sch,
 		up_write(&((struct nf_flowtable *)data)->flow_block_lock);
 		list_del(&block_cb->driver_list);
 		atomic64_inc(&oo_unbinds);
-		pr_info("%s: unbound from a flowtable\n", dev->name);
+		/* Its priv goes with the block_cb (oo_block_release()) */
+		pr_info("%s: unbound from flowtable %p (still bound to %u)\n",
+			dev->name, data, oo_block_count(dev) - 1);
 		return 0;
 	default:
 		return -EOPNOTSUPP;
@@ -1705,6 +1867,8 @@ static int oo_netdev_event(struct notifier_block *nb, unsigned long event,
 	case NETDEV_CHANGEADDR:
 	case NETDEV_CHANGEMTU:
 	case NETDEV_UNREGISTER:
+		if (oo_drv.is_port(dev) && atomic_read(&oo_nflows))
+			oo_esp_out_flush();
 		if (oo_drv.is_port(dev) || netif_is_bond_master(dev) ||
 		    oo_esp_is_xfrmi(dev))
 			oo_flows_purge_port(dev, 0);
@@ -1770,6 +1934,14 @@ static int oo_proc_show(struct seq_file *m, void *v)
 		seq_printf(m, "refused_%s %lld\n", oo_refusal_names[i],
 			   atomic64_read(&oo_refused_by[i]));
 	if (oo_active) {
+		struct oo_block_priv *priv;
+
+		/* One line per device and flowtable it is bound to now */
+		mutex_lock(&oo_block_lock);
+		list_for_each_entry(priv, &oo_block_priv_list, list)
+			seq_printf(m, "bound %s %p\n", priv->dev->name,
+				   priv->flowtable);
+		mutex_unlock(&oo_block_lock);
 		oo_esp_show(m);
 		oo_dbg_show(m);
 	}
@@ -1798,7 +1970,7 @@ static int __init oo_init(void)
 	if (err)
 		goto err_flows;
 
-	err = oo_esp_init();
+	err = oo_esp_init(oo_drv.is_port);
 	if (err)
 		goto err_cookies;
 	err = register_netdevice_notifier(&oo_netdev_nb);
