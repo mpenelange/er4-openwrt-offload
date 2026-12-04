@@ -1,0 +1,31 @@
+From: mpenelange <191051681+mpenelange@users.noreply.github.com>
+Subject: MIPS: Octeon: set the PKO queue mode on CN70XX
+
+cvmx_pko_initialize_global() sizes PKO's internal queue memory for the
+number of queues in use (PKO_REG_QUEUE_MODE), but only on CN38XX, CN58XX,
+CN56XX and CN52XX. On CN70XX the register stays 0 (256 queues). The
+vendor's SDK sets it on CN70XX (and Octeon II) as well.
+
+With mode 0 a CN7130 (Ubiquiti EdgeRouter 4) under sustained
+bidirectional load loses its place in a queue's command stream every few
+minutes: PKO takes the first word of a command for a buffer pointer,
+frees that address to the packet pool (IPD then receives a packet into
+memory that was never a packet buffer), reports PKO_REG_ERROR[CURRZERO]
+and never drains the queue again. With mode 2 the same load ran 55
+minutes without a stall, a bad free or a duplicated buffer; set back to 0
+on the same boot, it stalled within 6 minutes.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+--- a/arch/mips/cavium-octeon/executive/cvmx-pko.c
++++ b/arch/mips/cavium-octeon/executive/cvmx-pko.c
+@@ -208,7 +208,8 @@
+ 	 */
+ 	if (OCTEON_IS_MODEL(OCTEON_CN38XX) || OCTEON_IS_MODEL(OCTEON_CN58XX)
+ 	    || OCTEON_IS_MODEL(OCTEON_CN56XX)
+-	    || OCTEON_IS_MODEL(OCTEON_CN52XX)) {
++	    || OCTEON_IS_MODEL(OCTEON_CN52XX)
++	    || OCTEON_IS_MODEL(OCTEON_CN70XX)) {
+ 		int num_interfaces = cvmx_helper_get_number_of_interfaces();
+ 		int last_port =
+ 		    cvmx_helper_get_last_ipd_port(num_interfaces - 1);

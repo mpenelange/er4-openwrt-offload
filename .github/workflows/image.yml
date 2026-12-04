@@ -1,6 +1,7 @@
-# Builds the EdgeRouter 4 base: OpenWrt's own config plus patch 703, nothing else in the kernel,
+# Builds the EdgeRouter 4 base: OpenWrt's own config plus the patches here (703, the offload's
+# driver hooks, and 704, the PKO queue mode fix), nothing else in the kernel,
 # and the ImageBuilder that comes with it. The base is the slow part (hours): it only changes
-# with OpenWrt or patch 703. The images people flash are assembled from its ImageBuilder by
+# with OpenWrt or the patches. The images people flash are assembled from its ImageBuilder by
 # kmod.yml, in minutes, with the kmods (kmod-octeon-offload, kmod-octeon-crypto-aes) and their
 # apk feed in them, so every kmod release gets images without rebuilding the base.
 #
