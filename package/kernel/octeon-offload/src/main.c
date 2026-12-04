@@ -1616,13 +1616,28 @@ static void oo_flows_purge(bool (*match)(const struct oo_flow *flow,
 {
 	struct rhashtable_iter iter;
 	struct oo_flow *flow;
+	unsigned int tries = 0;
 	bool resized;
 
 	mutex_lock(&oo_lock);
 	do {
 		/* Removing flows can shrink the table, and a walk across a
 		 * resize may miss some: walk again until one doesn't cross one.
+		 *
+		 * The resize is finished by a work item, usually queued on
+		 * this CPU, and every walk crosses it until then: sleep before
+		 * walking again so it can run (without that this loop never
+		 * ended on a kernel that doesn't preempt), and give up after a
+		 * few seconds rather than hang whoever is waiting for us.
 		 */
+		if (tries++) {
+			if (tries > 200) {
+				pr_warn_once("flow table still resizing after %u walks; some flows may outlive their port until they expire\n",
+					     tries - 1);
+				break;
+			}
+			schedule_timeout_uninterruptible(msecs_to_jiffies(20));
+		}
 		resized = false;
 		rhashtable_walk_enter(&oo_cookies, &iter);
 		rhashtable_walk_start(&iter);
