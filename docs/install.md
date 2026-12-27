@@ -39,5 +39,5 @@ signed with [keys/er4-offload.pem](../keys/er4-offload.pem). On an image without
 
 ```sh
 wget -O /etc/apk/keys/er4-offload.pem https://mpenelange.github.io/er4-openwrt-offload/er4-offload.pem
-echo https://mpenelange.github.io/er4-openwrt-offload/25.12.6/packages.adb > /etc/apk/repositories.d/er4-offload.list
+echo https://mpenelange.github.io/er4-openwrt-offload/25.12.7/packages.adb > /etc/apk/repositories.d/er4-offload.list
 ```

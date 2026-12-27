@@ -2,7 +2,7 @@
 
 CI (`.github/workflows/`) splits the slow part from the fast one:
 
-- `image.yml` builds the base: OpenWrt from source with patch 703 (hours), and its ImageBuilder.
+- `image.yml` builds the base: OpenWrt from source with patches 703 and 704 (hours), and its ImageBuilder.
   It only runs for a new OpenWrt release or a change to the patch. A tag `openwrt-<version>`
   publishes that release's ImageBuilder, base manifest and initramfs; a push to main is a test
   build.
@@ -15,11 +15,11 @@ CI (`.github/workflows/`) splits the slow part from the fast one:
 Development happens on main. The base, by hand:
 
 ```sh
-git clone --branch v25.12.6 https://github.com/openwrt/openwrt.git
+git clone --branch v25.12.7 https://github.com/openwrt/openwrt.git
 cd openwrt
 cp ../er4-openwrt-offload/patches/octeon-6.12/*.patch target/linux/octeon/patches-6.12/
 ./scripts/feeds update -a && ./scripts/feeds install -a
-curl -fLo .config https://downloads.openwrt.org/releases/25.12.6/targets/octeon/generic/config.buildinfo
+curl -fLo .config https://downloads.openwrt.org/releases/25.12.7/targets/octeon/generic/config.buildinfo
 make defconfig && make -j$(nproc) IGNORE_ERRORS=m
 ```
 
@@ -34,7 +34,7 @@ The kernel's vermagic must match the official one, or official kmods (and ours) 
 `cat build_dir/target-*/linux-octeon_generic/linux-*/.vermagic` must print the hash after the
 `~` in the `kernel` entry of the release's `targets/octeon/generic/packages/index.json`.
 
-The kmods, with the official SDK (`openwrt-sdk-25.12.6-octeon-generic_*.tar.zst`): the SDK's
+The kmods, with the official SDK (`openwrt-sdk-25.12.7-octeon-generic_*.tar.zst`): the SDK's
 kernel only lacks patch 703's header, which is all the kmod needs (it reaches the driver through
 `symbol_get()`):
 

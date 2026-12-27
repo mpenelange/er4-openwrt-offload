@@ -16,7 +16,7 @@
 # it also needs a new PKG_RELEASE of kmod-octeon-offload to be released.
 #
 # The images: the base's package set (the official one) without attended sysupgrade (owut and
-# the LuCI app: they'd flash an official image, which lacks patch 703), plus the kmods,
+# the LuCI app: they'd flash an official image, which lacks patches 703 and 704), plus the kmods,
 # apk-restore and the feed, in openwrt-<version> (replaced on every run: the newest kmods, and OpenWrt's newest
 # packages for that release) and in octeon-offload-r<N>.
 #

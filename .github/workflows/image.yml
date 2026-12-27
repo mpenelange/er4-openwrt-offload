@@ -222,12 +222,12 @@ jobs:
           REL: ${{ steps.rel.outputs.release }}
         run: |
           kernel=$(grep '^kernel - ' ib/*-base.manifest | cut -d' ' -f3)
-          notes="OpenWrt $REL for the Ubiquiti EdgeRouter 4, with the hardware offload: the official build plus patch 703 (the driver hooks the offload needs) and kmod-octeon-offload and kmod-octeon-crypto-aes installed and turned on.
+          notes="OpenWrt $REL for the Ubiquiti EdgeRouter 4, with the hardware offload: the official build plus patch 703 (the driver hooks the offload needs) and patch 704 (the PKO queue mode fix for transmit stalls and memory corruption under load on the CN70XX), with kmod-octeon-offload and kmod-octeon-crypto-aes installed and turned on.
           Kernel $kernel: the same as the official release, so packages and kmods from downloads.openwrt.org install.
 
           Flash the sysupgrade image (\`sysupgrade -v <file>\`); its name says which kmod release it carries (offload-r<N>). Newer kmods come from the feed the image carries: \`apk update && apk upgrade kmod-octeon-offload\`. Every kmod release (octeon-offload-r*) keeps its own images and apks, to go back to.
 
-          The ImageBuilder here is the one these images are assembled with (patch 703's kernel; everything else from OpenWrt's feeds). Base built from $(git -C src rev-parse --short HEAD)."
+          The ImageBuilder here is the one these images are assembled with (the kernel with patches 703 and 704; everything else from OpenWrt's feeds). Base built from $(git -C src rev-parse --short HEAD)."
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             # The tag moved (a fix) or a rebuild by hand: the base files become this build's.
             # Images stay until kmod.yml replaces them with ones from this ImageBuilder; any other
